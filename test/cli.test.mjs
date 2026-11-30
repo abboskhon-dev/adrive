@@ -54,6 +54,7 @@ else if (cmd.startsWith('logcat -d -v brief')) {
   process.stdout.write(process.env['JSLOG' + n] ?? process.env.JSLOG ?? '');
 }
 else if (cmd.startsWith('pidof ')) process.stdout.write('1234');
+else if (cmd === 'date +%s') process.stdout.write('1700000000\\n');
 else if (cmd === 'dumpsys window displays') process.stdout.write(process.env.DISPLAYS || '');
 else if (cmd === 'wm size') process.stdout.write(process.env.WM_SIZE || '');
 else if (cmd === "'dumpsys' 'media.audio_flinger'") process.stdout.write(process.env.AUDIO || '');
@@ -72,14 +73,14 @@ const environment = (extra) => ({ ...process.env, PATH: `${dir}:${process.env.PA
   DUMP: JSON.stringify({ version: 1, windows: [window([node()])] }),
   FOCUS: 'mCurrentFocus=Window{a u0 com.example/.MainActivity}', ADRIVE_NO_DAEMON: '1', XDG_CACHE_HOME: join(dir, 'cache'), ...extra })
 const recorded = () => readFileSync(callsFile, 'utf8').split('\n').filter(Boolean).map(JSON.parse)
-function run(args, extra = {}) {
+function run(args, extra = {}, timeout = 5000) {
   writeFileSync(callsFile, '')
   rmSync(`${callsFile}.n`, { force: true })
   rmSync(`${callsFile}.d`, { force: true })
   rmSync(`${callsFile}.alive`, { force: true })
   rmSync(`${callsFile}.js`, { force: true })
   const result = spawnSync(process.execPath, [join(dir, 'adrive.mjs'), ...args], {
-    encoding: 'utf8', timeout: 5000, env: environment(extra) })
+    encoding: 'utf8', timeout, env: environment(extra) })
   return { ...result, calls: recorded() }
 }
 // The daemon tests answer from this process, so the CLI must not block it.
@@ -745,7 +746,7 @@ test('reload sends Metro a reload and waits for the JS to restart', async () => 
     writeFileSync(callsFile, '')
     rmSync(`${callsFile}.js`, { force: true })
     const child = spawn(process.execPath, [join(dir, 'adrive.mjs'), 'reload', '--quiet', '--port', String(metro.address().port)],
-      { env: environment({ JSLOG0: started(1), JSLOG: started(2) }) })
+      { env: environment({ JSLOG0: started(1), JSLOG: started(2) }), timeout: 10000 })
     let stdout = ''
     child.stdout.on('data', (chunk) => { stdout += chunk })
     const status = await new Promise((resolve) => child.on('close', resolve))
@@ -768,8 +769,13 @@ test('reload falls back to the dev menu, only in the app and only in React Nativ
   assert.ok(!other.calls.some(isInput))
 
   const browser = JSON.stringify({ version: 1, windows: [window([node({ text: 'Reload' })])] })
-  const release = run(['reload', '--quiet', '--port', '1'], { DUMP: browser, JSLOG: started(1) })
+  const release = run(['reload', '--quiet', '--port', '1'], { DUMP: browser, JSLOG: started(1) }, 15000)
   assert.equal(release.status, 1)
   assert.match(release.stderr, /opened no React Native dev menu/)
-  assert.deepEqual(release.calls.filter(isInput), [shellCommand('input', 'keyevent', 82)])
+  assert.deepEqual(release.calls.filter(isInput), [shellCommand('input', 'keyevent', 82), shellCommand('input', 'keyevent', 4)])
+  assert.ok(release.calls.some((c) => c[1]?.startsWith('logcat -d -v brief -t 1700000000.000 ')))
+
+  const port = run(['reload', '--port', '80810'])
+  assert.equal(port.status, 1)
+  assert.match(port.stderr, /--port must be <= 65535/)
 })

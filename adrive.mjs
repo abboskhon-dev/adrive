@@ -348,21 +348,25 @@ async function waitFor(query, seconds, present, windows, all = false) {
   throw new Error(`timed out waiting for "${query}" to ${present ? 'appear' : 'disappear'}`)
 }
 
-const SETTLE_MS = 2000, QUIET_MS = 300
+const SETTLE_MS = 2000, QUIET_MS = 300, RENDER_MS = 1000
 const ACTIONS = new Set(['tap', 'longpress', 'slide', 'type', 'swipe', 'scroll', 'key', 'reload'])
 const box = (n) => [n.class, n.id, n.left, n.top, n.right, n.bottom].join('|')
 const nodeKey = (n) => `${box(n)}|${n.text}|${n.desc}|${!!n.checked}|${!!n.selected}`
 const nodesOf = (data) => data.windows.flatMap((w) => w.nodes)
 const layout = (nodes) => nodes.map(box).sort().join('\n')
 // Settled: no accessibility event for QUIET_MS, or the same layout for QUIET_MS while labels animate.
-async function settle(windows, start) {
+async function settle(windows, start, min = 0) {
+  const end = start + min + SETTLE_MS, early = start + min
   let data = await dump(false, windows), nodes = nodesOf(data), stable = Date.now()
   const flips = new Map()
   let reads = 0
   const done = (settled) => ({ data, nodes, settled, animating: new Set([...flips].filter(([, c]) => c > 1).map(([b]) => b)) })
-  while (Date.now() - start < SETTLE_MS) {
-    const seq = lastSeq, left = SETTLE_MS - (Date.now() - start)
-    if (seq !== undefined && (await daemonAsk({ cmd: 'change', seq, timeoutMs: Math.min(QUIET_MS, left) }))?.seq === seq) return done(left >= QUIET_MS)
+  while (Date.now() < end) {
+    const seq = lastSeq, left = end - Date.now()
+    if (seq !== undefined && (await daemonAsk({ cmd: 'change', seq, timeoutMs: Math.min(QUIET_MS, left) }))?.seq === seq) {
+      if (Date.now() >= early) return done(left >= QUIET_MS)
+      continue
+    }
     if (seq === undefined) await sleep(Math.min(100, left))
     data = await dump(false, windows)
     const next = nodesOf(data), last = new Set(nodes.map(nodeKey))
@@ -370,7 +374,7 @@ async function settle(windows, start) {
     for (const n of next) if (!last.has(nodeKey(n))) flips.set(box(n), (flips.get(box(n)) ?? 0) + 1)
     nodes = next
     // Two reads, so a label changing on every read is seen twice and counted as animating.
-    if (++reads >= 2 && Date.now() - stable >= QUIET_MS) return done(true)
+    if (++reads >= 2 && Date.now() - stable >= QUIET_MS && Date.now() >= early) return done(true)
   }
   return done(false)
 }
@@ -450,7 +454,7 @@ function wsFrame(text) {
 // Metro relays a broadcast on its /message socket to every app connected to it.
 function metroReload(port) {
   return new Promise((resolve, reject) => {
-    const req = httpRequest({ host: 'localhost', port, path: '/message', timeout: 2000,
+    const req = httpRequest({ host: '127.0.0.1', port, path: '/message', timeout: 2000,
       headers: { Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': randomBytes(16).toString('base64') } })
     req.on('upgrade', (_res, socket) => {
       socket.on('error', () => {})
@@ -463,34 +467,41 @@ function metroReload(port) {
     req.end()
   })
 }
-// React Native logs this line each time its JS starts.
-function jsStarts(pid) {
-  return (sh(`logcat -d -v brief --pid=${pid} -s ReactNativeJS:I; true`).match(/Running "/g) ?? []).length
+// React Native logs this line each time its JS starts; counting from a mark survives ring-buffer rotation.
+function jsStarts(pid, since) {
+  return (sh(`logcat -d -v brief -t ${since} --pid=${pid} -s ReactNativeJS:I; true`).match(/Running "/g) ?? []).length
 }
-async function restarted(pid, before, ms) {
-  for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) if (jsStarts(pid) > before) return true
+function mark() {
+  const s = sh('date +%s').trim()
+  if (!/^\d+$/.test(s)) throw new Error(`could not read the device clock: ${s}`)
+  return `${s}.000`
+}
+async function restarted(pid, since, before, ms) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(250)) if (jsStarts(pid, since) > before) return true
   return false
 }
 // Metro first; the dev menu when Metro is unreachable or the app ignores it.
 async function reload(pkg, port) {
-  const pid = sh(`pidof ${quote(pkg)}; true`).trim().split(/\s+/)[0]
-  if (!/^\d+$/.test(pid)) throw new Error(`${pkg} is not running`)
-  let before = jsStarts(pid), why
+  const id = pid(pkg), since = mark()
+  let before = jsStarts(id, since), why
   try {
     await metroReload(port)
-    if (await restarted(pid, before, 5000)) return `reloaded ${pkg} through Metro on port ${port}`
-    why = `${pkg} did not reload through Metro on port ${port}`
+    // Metro rebuilds the bundle before the app restarts, which takes a while after big edits.
+    if (await restarted(id, since, before, 15000)) return `reloaded ${pkg} through Metro on port ${port}`
+    why = `${pkg} did not reload through Metro on port ${port} within 15 s`
   } catch (e) { why = e.message }
   if (foreground().split('/')[0] !== pkg) throw new Error(`${why}; bring ${pkg} to the foreground to reload it through its dev menu`)
-  before = jsStarts(pid)
+  before = jsStarts(id, since)
   await inject({ cmd: 'key', key: '82' }, 'keyevent', 82)
   // An item only React Native's dev menu has, so another app's "Reload" is never tapped.
-  try { await waitFor('Change Bundle Location', 3, true, false) } catch {
+  try { await waitFor('Change Bundle Location', 3, true, false) } catch (e) {
+    if (!e.message.startsWith('timed out')) throw e
+    await inject({ cmd: 'key', key: '4' }, 'keyevent', 4)
     throw new Error(`${why}, and the menu key opened no React Native dev menu; is this a debug build?`)
   }
   const p = await point('Reload', undefined, false)
   await inject({ cmd: 'tap', x: p.x, y: p.y }, 'tap', p.x, p.y)
-  if (!await restarted(pid, before, 10000)) throw new Error(`tapped Reload in the dev menu, but ${pkg} did not restart its JS within 10 s`)
+  if (!await restarted(id, since, before, 10000)) throw new Error(`tapped Reload in the dev menu, but ${pkg} did not restart its JS within 10 s`)
   return `reloaded ${pkg} through the dev menu (${why})`
 }
 
@@ -787,6 +798,7 @@ async function act(cmd, args, flags, windows, ready = async () => {}) {
     case 'reload': {
       arity(args, 0, 0, 'reload [--package pkg] [--port N]')
       const port = number(flags['--port'] ?? 8081, '--port', 1)
+      if (port > 65535) throw new Error('--port must be <= 65535')
       const pkg = pkgArg(flags['--package'])
       await ready()
       return reload(pkg, port)
@@ -828,8 +840,8 @@ async function main([cmd, ...raw]) {
       before = recent?.windows === windows ? recent.data : await dump(false, windows)
       start = Date.now()
     })
-    // A reload returns once the JS restarted; the new screen renders after that.
-    const d = screenDiff(before, await settle(windows, cmd === 'reload' ? Date.now() : start))
+    // A reload returns once the JS restarted; the new screen can take a second to render.
+    const d = screenDiff(before, await settle(windows, cmd === 'reload' ? Date.now() : start, cmd === 'reload' ? RENDER_MS : 0))
     if (flags['--json']) return console.log(JSON.stringify({ ...(line && { done: line }), ...d }))
     if (line) console.log(line)
     return console.log(formatDiff(d))
