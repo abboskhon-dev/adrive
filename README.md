@@ -126,6 +126,18 @@ Steps can be `look`, `tap`, `longpress`, `slide`, `type`, `swipe`, `scroll`, `ke
 
 Each step's frame counts include the half second or so adrive spends reading memory between steps, while CPU covers only the step itself. CPU is only reported for the app's main process, and a thread that exits during a step loses its time. If the app restarts during a step, CPU is not reported for it.
 
+### Catching regressions
+
+One run is noisy, so compare many. `--repeat N` runs the steps N times (start them with a `launch` so each round begins the same way) and prints each step's medians; `--save base.json` keeps every sample. Later, `--baseline base.json` runs again and compares p90 frame time, janky frames, CPU and PSS per step:
+
+```sh
+adrive run steps.json --package com.example.app --repeat 10 --save base.json
+# change the app
+adrive run steps.json --package com.example.app --repeat 10 --baseline base.json
+```
+
+Each metric gets the change in median with a 95% bootstrap interval, Cliff's delta and a one-sided Mann–Whitney p. A change counts as a regression only when it is significant after correcting for the number of steps and metrics, its interval excludes zero, and it is at least 2 ms of p90, 1 janky frame, 20 ms of CPU or 2 MB of PSS. On a regression `run` exits 1, so it can gate CI. The baseline must be for the same package, steps and settle times, and `run` refuses a `--repeat` too small to detect a change across that many steps; `--trace` works with one round only.
+
 ## Windows and output
 
 By default, inspection and matching use the active root. Add `--windows` to `ui`, `look`, `tap`, `longpress`, `slide`, `wait`, or `gone` to include interactive windows such as the keyboard. Windows retain Android's descending Z-order; exact matches still take precedence over substring matches. `--all` includes visible unlabeled/non-actionable nodes. An app must expose accessibility nodes; custom canvas pixels are not automatically recognizable controls.

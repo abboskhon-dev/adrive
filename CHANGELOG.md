@@ -12,6 +12,8 @@ release retitles it `## <version> — <date>`.
 
 ### Added
 
+- **`run --baseline` catches perf regressions** (#26)
+  - `--repeat N` runs the steps N times, `--save` keeps the samples, and `--baseline` flags a step whose p90, janky frames, CPU or PSS got significantly worse, exiting 1.
 - **`reload` for React Native debug builds** (#43)
   - Reloads the JS through Metro, or through the dev menu when Metro can't, waits for it to restart and prints what changed.
 - **`type` takes any Unicode** (#30)
