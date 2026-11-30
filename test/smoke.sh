@@ -13,8 +13,12 @@ record() { printf '%s\t%s\n' "$1" "$2" >> "$out"; [ "$2" != fail ] || failed=1; 
 check() { name=$1; shift; if "$@"; then record "$name" pass; else record "$name" fail; fi; }
 
 settings() {
-  $A launch com.android.settings || return 1
-  for i in $(seq 20); do $A current | grep -q com.android.settings && return; sleep 1; done
+  # Right after boot the launcher may not take focus yet, so launch again every 10 s.
+  for i in $(seq 60); do
+    [ $((i % 10)) != 1 ] || $A launch com.android.settings || true
+    $A current | grep -q com.android.settings && return
+    sleep 1
+  done
   return 1
 }
 check launch settings

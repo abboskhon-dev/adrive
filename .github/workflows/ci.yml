@@ -125,12 +125,12 @@ jobs:
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
-          script: ADRIVE_REQUIRE_FIXTURES=1 ./test/smoke.sh compat/compat.tsv
+          script: ADRIVE_REQUIRE_FIXTURES=1 ./test/smoke.sh compat/compat.tsv || { adb logcat -d > compat/logcat.txt; exit 1; }
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: compat-${{ matrix.api }}
-          path: compat/compat.tsv
+          path: compat/
 
   compatibility:
     needs: emulator

@@ -7,6 +7,7 @@ SDK=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
 AAPT2=$(command -v aapt2 || ls "$SDK"/build-tools/*/aapt2 2>/dev/null | tail -1)
 [ -n "$AAPT2" ] || { echo "Set ANDROID_HOME to an installed Android SDK, or put aapt2 on PATH." >&2; exit 1; }
 TIMER='[0-9]+:[0-9]{2}\.[0-9]{3}'
+EDITABLE='const n=JSON.parse(require("fs").readFileSync(0)).windows.flatMap((w)=>w.nodes).find((n)=>n.editable);if(!n)process.exit(1);console.log(n.x+","+n.y)'
 ran=0
 for dir in ${*:-fixture compose flutter react-native}; do
   apk=bench/$dir/build/fixture.apk
@@ -16,6 +17,8 @@ for dir in ${*:-fixture compose flutter react-native}; do
   log=$(adb install -r -g "$apk" 2>&1) || { echo "$dir: install failed"; echo "$log"; exit 1; }
   adb shell am force-stop "$pkg"
   $A launch "$pkg"
+  # A cold start on an old emulator can take over 10 s.
+  $A wait 'Mute Bass' 40 >/dev/null || true
   out=$($A ui --wait 'Mute Bass') || { echo "$dir: 'Mute Bass' never appeared"; echo "$out"; exit 1; }
   for label in 'Mute Bass' 'taps 0' 'Stem 0'; do
     echo "$out" | grep -q "$label" || { echo "$dir: ui is missing '$label'"; echo "$out"; exit 1; }
@@ -28,7 +31,8 @@ for dir in ${*:-fixture compose flutter react-native}; do
   [ "$t1" != "$t2" ] || { echo "$dir: the timer is stuck at $t1"; exit 1; }
   $A tap 'Mute Bass' --quiet
   $A wait 'taps 1' 5
-  $A tap Note --quiet
+  # Flutter exposes hintText only on API 28+, so fall back to the one editable field.
+  $A tap Note --quiet 2>/dev/null || $A tap "$($A ui --json | node -e "$EDITABLE")" --quiet
   $A type --quiet -- 'Größe 日本 👍'
   $A ui | grep -q 'Größe 日本 👍' || { echo "$dir: type did not set the Note field"; $A ui; exit 1; }
   adb shell am force-stop "$pkg"
