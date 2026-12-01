@@ -40,6 +40,7 @@ the issue first saves a rewrite in review.
 - Open the PR as a draft.
 - CI runs only on `main`, so run the checks locally before every push: `npm test`, `./build.sh`
   if `helper/` or `build.sh` changed, and `test/smoke.sh` on a device or emulator for device changes (it also runs the fixtures you have built).
+  To measure a flake, run the CI workflow by hand with `repeat` set (e.g. `gh workflow run ci.yml --ref <branch> -f repeat=10`); the summary table shows each check's pass count.
 - Squash-merge with the PR title as the commit subject, so it ends in `(#N)`.
 - Add an entry to `CHANGELOG.md` under `Unreleased`: a bold headline with the PR number, details
   as sub-bullets; build and test changes go under `Internal`.

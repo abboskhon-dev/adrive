@@ -6,6 +6,10 @@ on:
   schedule:
     - cron: '0 3 * * 1'
   workflow_dispatch:
+    inputs:
+      repeat:
+        description: Rounds of the emulator matrix, to measure flakes
+        default: '1'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -85,19 +89,35 @@ jobs:
           name: fixture-${{ matrix.fixture }}
           path: bench/${{ matrix.fixture }}/build/fixture.apk
 
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REPEAT: ${{ inputs.repeat || '1' }}
+        # A push tests the oldest, a middle and the newest level; schedule and dispatch test all.
+        run: |
+          node -e '
+            const apis = process.env.EVENT === "push" ? ["26", "31", "37.0"] : ["26", "27", "28", "29", "30", "31", "32", "33", "34", "35", "36", "37.0"]
+            const rounds = +process.env.REPEAT
+            if (!Number.isInteger(rounds) || rounds < 1 || rounds * apis.length > 256) throw new Error("repeat must be 1-21")
+            // No google_apis x86_64 image for API 27.
+            const include = apis.flatMap((api) => Array.from({ length: rounds }, (_, i) => ({ api, round: i + 1, rounds,
+              target: api === "27" ? "default" : "google_apis" })))
+            console.log(`matrix=${JSON.stringify({ include })}`)
+          ' >> "$GITHUB_OUTPUT"
+
   emulator:
-    name: emulator (API ${{ matrix.api }})
-    needs: [helper, fixtures]
+    name: emulator (API ${{ matrix.api }}${{ matrix.rounds > 1 && format(', round {0}', matrix.round) || '' }})
+    needs: [helper, fixtures, plan]
     if: ${{ !cancelled() && needs.helper.result == 'success' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      matrix:
-        api: [26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, '37.0']
-        include:
-          # No google_apis x86_64 image for API 27.
-          - api: 27
-            target: default
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
       - run: mkdir compat && touch compat/compat.tsv
@@ -121,7 +141,7 @@ jobs:
       - uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ matrix.api }}
-          target: ${{ matrix.target || 'google_apis' }}
+          target: ${{ matrix.target }}
           arch: x86_64
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot
@@ -129,7 +149,7 @@ jobs:
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: compat-${{ matrix.api }}
+          name: compat-${{ matrix.api }}-${{ matrix.round }}
           path: compat/
 
   compatibility:
