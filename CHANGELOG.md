@@ -7,6 +7,10 @@ release retitles it `## <version> — <date>`.
 
 ### Fixed
 
+- **A helper that loses UiAutomation retries instead of failing**
+  - When the helper drops before an input reaches the app, a fresh helper redoes it; when it may have reached the app, the error now says why the helper stopped.
+- **`ui` no longer comes back empty after a fresh helper starts as a window opens**
+  - It falls back to the focused app window when Android never reports an active one.
 - **Flutter text fields show their hint** (#12)
   - An empty Flutter field is listed and matched by its hint, as a native one is, so `tap Note` finds it.
 

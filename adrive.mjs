@@ -138,7 +138,7 @@ function forwardedPort(create = true) {
   return Number.isInteger(port) && port > 0 ? port : null
 }
 // Resolves null when nothing answers: adb closes the forward if the helper is not listening.
-// An input the helper accepted but never finished resolves { lost: true }.
+// An input the helper accepted but may have half done resolves { lost: true }.
 function ask(port, request, timeout = 15000) {
   return new Promise((resolve) => {
     let data = ''
@@ -151,7 +151,7 @@ function ask(port, request, timeout = 15000) {
     socket.on('close', () => {
       const lines = data.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } })
       const reply = lines.filter((l) => !l?.accepted).at(-1)
-      resolve(lines.some((l) => l?.accepted) && (!reply || reply.restart) ? { lost: true } : reply ?? null)
+      resolve(lines.some((l) => l?.accepted) && (!reply || (reply.restart && reply.delivered !== false)) ? { lost: true, error: reply?.error } : reply ?? null)
     })
   })
 }
@@ -166,10 +166,11 @@ async function daemonAsk(fields) {
     if (!port) return null
     const request = { hash, protocol: PROTOCOL, ...fields }
     const timeout = 15000 + (fields.ms ?? 0) + (fields.timeoutMs ?? 0)
-    const lost = () => Object.assign(new Error(`the adrive helper stopped during ${acting ?? fields.cmd}, which may have happened; check the screen before retrying`), { fatal: true })
+    const lost = (r) => Object.assign(new Error(`the adrive helper stopped during ${acting ?? fields.cmd}${r.error ? ` (${r.error})` : ''}, which may have happened; check the screen before retrying`), { fatal: true })
     let reply = await ask(port, request, timeout)
-    if (reply?.lost) throw lost()
-    if (!reply || reply.error === 'stale') {
+    if (reply?.lost) throw lost(reply)
+    // A helper that lost UiAutomation before acting exits; a fresh one can redo the request.
+    if (!reply || reply.error === 'stale' || reply.restart) {
       ensureHelper(hash)
       const pid = +sh(`${helperRun} --serve ${hash} ${idle} >/dev/null 2>&1 & echo $!`).trim()
       reply = null
@@ -177,7 +178,7 @@ async function daemonAsk(fields) {
       for (let i = 1; !reply; i++) {
         await sleep(100)
         reply = await ask(port, request, timeout)
-        if (reply?.lost) throw lost()
+        if (reply?.lost) throw lost(reply)
         if (reply) break
         if (i % 5 === 0 && pid > 0 && !sh(`kill -0 ${pid} 2>/dev/null && echo up; true`).includes('up')) return null
         if (i === 150) throw Object.assign(new Error('adrive helper did not start within 15 s; run adrive daemon stop'), { fatal: true })
@@ -195,11 +196,13 @@ let lastRead = null
 function busyError() {
   return new Error(automationBusy() + (acting === 'type' ? '; type --keys still works for printable ASCII' : ''))
 }
-function helperOnce(flags) {
+function helperOnce(flags, retry = !flags.includes('--set-text')) {
   ensureHelper()
   let out
   try { out = sh(`${helperRun}${flags}`) } catch (e) {
     if (/already registered/.test(e.message)) throw busyError()
+    // ART on some emulators crashes in its JIT thread; a read is safe to redo.
+    if (retry && /Segmentation fault|Aborted/.test(e.message)) return helperOnce(flags, false)
     throw e
   }
   try { return JSON.parse(out) } catch {

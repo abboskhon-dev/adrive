@@ -15,10 +15,14 @@ check() { name=$1; shift; if "$@"; then record "$name" pass; else record "$name"
 settings() {
   # Right after boot the launcher may not take focus yet, so launch again every 10 s.
   for i in $(seq 60); do
-    [ $((i % 10)) != 1 ] || $A launch com.android.settings || true
+    if [ $((i % 10)) = 1 ]; then
+      adb shell input keyevent KEYCODE_WAKEUP; adb shell wm dismiss-keyguard
+      $A launch com.android.settings || true
+    fi
     $A current | grep -q com.android.settings && return
     sleep 1
   done
+  adb shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'
   return 1
 }
 check launch settings

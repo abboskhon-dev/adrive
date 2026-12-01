@@ -11,6 +11,7 @@ import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.util.Base64;
+import android.util.Log;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -33,6 +34,8 @@ public class Dump {
   static UiAutomation ua;
   static boolean connected;
   static long lastRequest;
+  // Whether this request already reached the app, so the CLI knows if a retry would act twice.
+  static boolean delivered;
   // Counts accessibility events, so a wait can tell whether the screen changed since its last read.
   static final Object events = new Object();
   static long eventCount;
@@ -149,6 +152,7 @@ public class Dump {
           } else {
             // Past this line the CLI must not resend: the input may already have happened.
             if (cmd.equals("tap") || cmd.equals("swipe") || cmd.equals("key") || cmd.equals("text")) write(client, new JSONObject().put("accepted", true).toString());
+            delivered = cmd.equals("text");
             try {
               if (cmd.equals("dump")) reply = snapshot(request.optBoolean("all"), request.optBoolean("windows"));
               else reply = input(cmd, request);
@@ -159,8 +163,9 @@ public class Dump {
               reply = new JSONObject().put("ok", false).toString();
             } catch (Throwable e) {
               // The connection may be dead; a fresh helper reconnects instead of failing forever.
+              Log.e("adrive", cmd + " failed", e);
               disconnect();
-              reply = new JSONObject().put("error", String.valueOf(cause(e))).put("restart", true).toString();
+              reply = new JSONObject().put("error", String.valueOf(cause(e))).put("restart", true).put("delivered", delivered).toString();
               exit = true;
             }
           }
@@ -309,6 +314,7 @@ public class Dump {
 
   static void inject(android.view.InputEvent e) {
     if (!ua.injectInputEvent(e, true)) throw new Refused();
+    delivered = true;
   }
 
   // A replaced helper can still hold the name for a moment while it exits.
@@ -345,12 +351,27 @@ public class Dump {
         }
       } else {
         AccessibilityNodeInfo root = ua.getRootInActiveWindow();
+        if (root == null && i >= 5) root = focusedAppRoot(info);
         if (root != null) result.put(window(root, all, root.getWindowId(), -1, 0));
       }
       if (result.length() == 0) Thread.sleep(100);
     }
     // No window yet (launch, keyguard) is a state to wait through, not a failure.
     return new JSONObject().put("version", 1).put("windows", result).put("seq", seq).toString();
+  }
+
+  // A connection made just before a window appears can miss which window is active, for good.
+  static AccessibilityNodeInfo focusedAppRoot(AccessibilityServiceInfo info) {
+    info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+    ua.setServiceInfo(info);
+    AccessibilityNodeInfo found = null;
+    for (AccessibilityWindowInfo window : ua.getWindows()) {
+      if (found == null && window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && (window.isFocused() || window.isActive())) found = window.getRoot();
+      window.recycle();
+    }
+    info.flags &= ~AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+    ua.setServiceInfo(info);
+    return found;
   }
 
   // A long-lived connection caches nodes; a snapshot must reflect the screen as it is now.
