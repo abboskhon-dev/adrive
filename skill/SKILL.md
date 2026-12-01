@@ -26,6 +26,7 @@ A ref follows its element if it moved (the line says `moved from`), and fails wi
 - `adrive launch <package>`, `adrive stop <package>`, `adrive current`, `adrive open <url>`, `adrive reload` (React Native debug JS).
 - `adrive log-clear`, do the action, then `adrive log` for the app's logcat; `adrive crash` for the last crash or ANR.
 - `adrive perf --reset`, do the action, then `adrive perf` for CPU by thread, memory and jank.
+- `adrive media` for the playback state and position in ms; `adrive audio` for track underruns.
 - `adrive run steps.json` measures a scripted flow step by step; `--repeat 10 --save base.json`, then `--baseline base.json`, flags a slower step.
 
 `adrive help` lists every command and flag. Don't run `adrive clear <package>` unless asked: it wipes the app's data.

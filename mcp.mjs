@@ -144,6 +144,12 @@ const TOOLS = {
     argv: (a) => ['audio', ...opt(a.package, '--package'), ...flag(a.json, '--json')],
     readOnly: true,
   },
+  media: {
+    description: 'The app\'s media session: playback state, position in ms (extrapolated to now), speed.',
+    props: { package: pkg, json: bool('Return structured JSON') },
+    argv: (a) => ['media', ...opt(a.package, '--package'), ...flag(a.json, '--json')],
+    readOnly: true,
+  },
   run: {
     description: 'Run a list of steps and measure each one: frames and jank, CPU by thread, memory. Returns JSON; on failure, the steps measured so far.',
     props: {

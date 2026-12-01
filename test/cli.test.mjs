@@ -58,6 +58,7 @@ else if (cmd.startsWith('pidof ')) process.stdout.write('1234');
 else if (cmd === 'date +%s') process.stdout.write('1700000000\\n');
 else if (cmd === 'dumpsys window displays') process.stdout.write(process.env.DISPLAYS || '');
 else if (cmd === 'wm size') process.stdout.write(process.env.WM_SIZE || '');
+else if (cmd === 'dumpsys media_session; echo; cat /proc/uptime') process.stdout.write((process.env.MEDIA || '') + '\\n1000.50 900.00\\n');
 else if (cmd === "'dumpsys' 'media.audio_flinger'") process.stdout.write(process.env.AUDIO || '');
 else if (cmd.startsWith('p=$(pidof')) {
   const n = Number(fs.existsSync(process.env.CALLS + '.n') ? fs.readFileSync(process.env.CALLS + '.n', 'utf8') : 0);
@@ -219,6 +220,36 @@ test('audio reports only the app\'s tracks, live and closed with underruns', () 
   const text = ok(run(['audio', '--package', 'com.example'], { AUDIO })).stdout
   assert.match(text, /08:25:37.718 track 454 .*underrun frames 2530 \(57.4 ms\)/)
   assert.doesNotMatch(text, /track 455|track 318/)
+})
+
+test('media reads the app\'s session and extrapolates the playing position', () => {
+  const session = (pkg, state) => [`    ExoPlayer ${pkg}/ExoPlayer (userId=0)`, '      ownerPid=1234, ownerUid=10100, userId=0',
+    `      package=${pkg}`, '      active=true', `      state=PlaybackState {${state}, custom actions=[], active item id=-1, error=null}`,
+    '      metadata: size=2, description=Song, Artist']
+  const MEDIA = ['MEDIA SESSION SERVICE (dumpsys media_session)', '  Sessions Stack - have 2 sessions:',
+    ...session('com.example', 'state=PLAYING(3), position=12000, buffered position=0, speed=1.5, updated=999500, actions=0'),
+    ...session('com.other', 'state=2, position=5, buffered position=0, speed=1.0, updated=1, actions=0')].join('\n')
+  const json = JSON.parse(ok(run(['media', '--package', 'com.example', '--json'], { MEDIA })).stdout)
+  assert.equal(json.now, 1000500)
+  assert.deepEqual(json.sessions.map(s => [s.tag, s.state, s.position, s.speed, s.current]), [['ExoPlayer', 'PLAYING', 12000, 1.5, 13500]])
+  const paused = MEDIA.replace('PLAYING(3)', 'PAUSED(2)')
+  assert.equal(JSON.parse(ok(run(['media', '--package', 'com.example', '--json'], { MEDIA: paused })).stdout).sessions[0].current, 12000)
+  assert.match(ok(run(['media', '--package', 'com.example'], { MEDIA })).stdout, /ExoPlayer PLAYING, position 13500 ms \(12000 ms reported 1000 ms ago\), speed 1.5\n  Song, Artist/)
+  assert.match(ok(run(['media', '--package', 'com.none'], { MEDIA })).stdout, /com.none: no media session/)
+})
+
+test('media keeps same-tag sessions apart, clamps the position and stays inside each session block', () => {
+  const MEDIA = ['  Sessions Stack - have 3 sessions:',
+    '    Now Playing/Main com.example/Now Playing/Main (userId=0)', '      ownerPid=1234, ownerUid=10100, userId=0', '      package=com.example', '      active=false',
+    '      state=PlaybackState {state=REWINDING(5), position=500, buffered position=0, speed=-2.0, updated=1000000, actions=0}',
+    '    Now Playing/Main com.example/Now Playing/Main (userId=0)', '      ownerPid=1234, ownerUid=10100, userId=0', '      package=com.example', '      active=true',
+    '      state=PlaybackState {state=PLAYING(3), position=700, buffered position=0, speed=, updated=1000510, actions=0}',
+    '    ExoPlayer com.example/ExoPlayer (userId=0)', '      ownerPid=1234, ownerUid=10100, userId=0', '      package=com.example',
+    '  Other section:', '      state=PlaybackState {state=PLAYING(3), position=9, buffered position=0, speed=1.0, updated=1, actions=0}'].join('\n')
+  const { sessions } = JSON.parse(ok(run(['media', '--package', 'com.example', '--json'], { MEDIA })).stdout)
+  assert.deepEqual(sessions.map(s => [s.tag, s.active, s.state, s.current, s.ago]),
+    [['Now Playing/Main', false, 'REWINDING', 0, 500], ['Now Playing/Main', true, 'PLAYING', null, 0], ['ExoPlayer', false, null, null, null]])
+  assert.doesNotMatch(ok(run(['media', '--package', 'com.example'], { MEDIA })).stdout, /NaN/)
 })
 
 const fixtureHash = createHash('md5').update('fixture').digest('hex')
