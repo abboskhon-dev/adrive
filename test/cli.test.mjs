@@ -36,6 +36,7 @@ else if (cmd.includes('--set-text')) {
 else if (cmd.includes('app_process')) {
   const n = Number(fs.existsSync(process.env.CALLS + '.d') ? fs.readFileSync(process.env.CALLS + '.d', 'utf8') : 0);
   fs.writeFileSync(process.env.CALLS + '.d', String(n + 1));
+  if (String(n) === process.env.SEGV) { process.stderr.write('Segmentation fault'); process.exit(139); }
   process.stdout.write(process.env['DUMP' + n] ?? process.env.DUMP);
 }
 else if (args[0] === 'get-serialno') process.stdout.write((process.env.SERIALNO || 'device-1') + '\\n');
@@ -376,6 +377,11 @@ test('an input the helper accepted is never sent again, even if the helper dies 
   try {
     assert.equal((await runWithDaemon(['tap', '--quiet', 'Play'], done.port)).status, 0)
   } finally { await done.close() }
+})
+test('a one-shot read that crashes is redone once', () => {
+  const dump = JSON.stringify({ version: 1, windows: [window([node({ text: 'Again' })])] })
+  const result = ok(run(['ui'], { DUMP: dump, SEGV: '0', ADRIVE_NO_DAEMON: '1' }))
+  assert.match(result.stdout, /Again/)
 })
 test('a busy UiAutomation names the client that holds it', () => {
   const busy = (ps) => run(['ui'], { BUSY: '1', PS: ps })

@@ -196,11 +196,13 @@ let lastRead = null
 function busyError() {
   return new Error(automationBusy() + (acting === 'type' ? '; type --keys still works for printable ASCII' : ''))
 }
-function helperOnce(flags) {
+function helperOnce(flags, retry = !flags.includes('--set-text')) {
   ensureHelper()
   let out
   try { out = sh(`${helperRun}${flags}`) } catch (e) {
     if (/already registered/.test(e.message)) throw busyError()
+    // ART on some emulators crashes in its JIT thread; a read is safe to redo.
+    if (retry && /Segmentation fault|Aborted/.test(e.message)) return helperOnce(flags, false)
     throw e
   }
   try { return JSON.parse(out) } catch {
