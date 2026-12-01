@@ -11,6 +11,7 @@ import android.view.InputDevice;
 import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.util.Base64;
+import android.util.Log;
 import android.view.MotionEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -33,6 +34,8 @@ public class Dump {
   static UiAutomation ua;
   static boolean connected;
   static long lastRequest;
+  // Whether this request already reached the app, so the CLI knows if a retry would act twice.
+  static boolean delivered;
   // Counts accessibility events, so a wait can tell whether the screen changed since its last read.
   static final Object events = new Object();
   static long eventCount;
@@ -149,6 +152,7 @@ public class Dump {
           } else {
             // Past this line the CLI must not resend: the input may already have happened.
             if (cmd.equals("tap") || cmd.equals("swipe") || cmd.equals("key") || cmd.equals("text")) write(client, new JSONObject().put("accepted", true).toString());
+            delivered = cmd.equals("text");
             try {
               if (cmd.equals("dump")) reply = snapshot(request.optBoolean("all"), request.optBoolean("windows"));
               else reply = input(cmd, request);
@@ -159,8 +163,9 @@ public class Dump {
               reply = new JSONObject().put("ok", false).toString();
             } catch (Throwable e) {
               // The connection may be dead; a fresh helper reconnects instead of failing forever.
+              Log.e("adrive", cmd + " failed", e);
               disconnect();
-              reply = new JSONObject().put("error", String.valueOf(cause(e))).put("restart", true).toString();
+              reply = new JSONObject().put("error", String.valueOf(cause(e))).put("restart", true).put("delivered", delivered).toString();
               exit = true;
             }
           }
@@ -309,6 +314,7 @@ public class Dump {
 
   static void inject(android.view.InputEvent e) {
     if (!ua.injectInputEvent(e, true)) throw new Refused();
+    delivered = true;
   }
 
   // A replaced helper can still hold the name for a moment while it exits.

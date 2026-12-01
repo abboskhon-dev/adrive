@@ -360,6 +360,18 @@ test('an input the helper accepted is never sent again, even if the helper dies 
     assert.match(result.stderr, /helper stopped during longpress/)
     assert.deepEqual(result.calls.filter(isInput), [])
   } finally { await dead.close() }
+  const undelivered = await fakeDaemon(data, '{"accepted":true}\n{"error":"UiAutomation not connected","restart":true,"delivered":false}\n', '{"accepted":true}\n{"ok":true}\n')
+  try {
+    const result = await runWithDaemon(['tap', '--quiet', 'Play'], undelivered.port)
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(undelivered.requests.filter((r) => r.cmd === 'tap').length, 2)
+  } finally { await undelivered.close() }
+  const half = await fakeDaemon(data, '{"accepted":true}\n{"error":"DeadObjectException","restart":true,"delivered":true}\n')
+  try {
+    const result = await runWithDaemon(['tap', '--quiet', 'Play'], half.port)
+    assert.match(result.stderr, /stopped during tap \(DeadObjectException\), which may have happened/)
+    assert.equal(half.requests.filter((r) => r.cmd === 'tap').length, 1)
+  } finally { await half.close() }
   const done = await fakeDaemon(data, '{"accepted":true}\n{"ok":true}\n')
   try {
     assert.equal((await runWithDaemon(['tap', '--quiet', 'Play'], done.port)).status, 0)
