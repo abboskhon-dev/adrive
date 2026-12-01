@@ -351,12 +351,27 @@ public class Dump {
         }
       } else {
         AccessibilityNodeInfo root = ua.getRootInActiveWindow();
+        if (root == null && i >= 5) root = focusedAppRoot(info);
         if (root != null) result.put(window(root, all, root.getWindowId(), -1, 0));
       }
       if (result.length() == 0) Thread.sleep(100);
     }
     // No window yet (launch, keyguard) is a state to wait through, not a failure.
     return new JSONObject().put("version", 1).put("windows", result).put("seq", seq).toString();
+  }
+
+  // A connection made just before a window appears can miss which window is active, for good.
+  static AccessibilityNodeInfo focusedAppRoot(AccessibilityServiceInfo info) {
+    info.flags |= AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+    ua.setServiceInfo(info);
+    AccessibilityNodeInfo found = null;
+    for (AccessibilityWindowInfo window : ua.getWindows()) {
+      if (found == null && window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION && (window.isFocused() || window.isActive())) found = window.getRoot();
+      window.recycle();
+    }
+    info.flags &= ~AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+    ua.setServiceInfo(info);
+    return found;
   }
 
   // A long-lived connection caches nodes; a snapshot must reflect the screen as it is now.
