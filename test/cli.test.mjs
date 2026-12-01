@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { createServer as createHttpServer } from 'node:http'
 import { createHash } from 'node:crypto'
-import { quote } from '../adrive.mjs'
+import { quote, compare } from '../adrive.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'adrive-test-'))
 after(() => rmSync(dir, { recursive: true, force: true }))
@@ -446,9 +446,9 @@ test('mcp lists tools and runs them with literal arguments', () => {
 
 const stepsFile = join(dir, 'steps.json')
 const stat = (tid, name, ticks) => `${tid} (${name}) S 1 1 0 0 -1 0 0 0 0 0 ${ticks} 0 0 0 20 0 1 0`
-const sampleOut = (ticks, pss, frames) => [`pid 1234`, stat(1234, 'main', ticks[0]), stat(1240, 'RenderThread', ticks[1]),
+const sampleOut = (ticks, pss, frames, p90 = 12) => [`pid 1234`, stat(1234, 'main', ticks[0]), stat(1240, 'RenderThread', ticks[1]),
   '---', `        TOTAL PSS:   ${pss}            TOTAL RSS:   1`, '---',
-  `Total frames rendered: ${frames}`, 'Janky frames: 3 (10.00%)', '50th percentile: 6ms', '90th percentile: 12ms', '99th percentile: 40ms',
+  `Total frames rendered: ${frames}`, 'Janky frames: 3 (10.00%)', '50th percentile: 6ms', `90th percentile: ${p90}ms`, '99th percentile: 40ms',
   '---', stat(1234, 'main', ticks[0] + 1), stat(1240, 'RenderThread', ticks[1])].join('\n')
 
 test('bad steps fail before invoking adb', () => {
@@ -505,6 +505,48 @@ test('a failed measurement still stops the trace and reports earlier steps', () 
     assert.equal(JSON.parse(result.stdout).steps.length, steps, fail)
     assert.ok(result.calls.some((c) => c[1]?.startsWith('kill -TERM 777')), fail)
   }
+})
+test('run --repeat saves samples and --baseline flags a slower step', () => {
+  writeFileSync(stepsFile, JSON.stringify([['key', 'back']]))
+  const base = join(dir, 'base.json')
+  const p90s = (shift) => Object.fromEntries([...Array(11).keys()].map((n) => [`SAMPLE${n}`, sampleOut([1, 1], 1000, 5, 12 + (n % 3) + shift)]))
+  ok(run(['run', stepsFile, '--package', 'com.example', '--repeat', '10', '--save', base], p90s(0)))
+  const saved = JSON.parse(readFileSync(base, 'utf8'))
+  assert.equal(saved.steps[0].samples.p90.length, 10)
+  const same = ok(run(['run', stepsFile, '--package', 'com.example', '--repeat', '10', '--baseline', base], p90s(0)))
+  assert.match(same.stdout, /p90 13 -> 13 ms/)
+  assert.doesNotMatch(same.stdout, /REGRESSION/)
+  const slower = run(['run', stepsFile, '--package', 'com.example', '--repeat', '10', '--baseline', base], p90s(8))
+  assert.equal(slower.status, 1)
+  assert.match(slower.stdout, /p90 13 -> 21 ms \(\+8.*REGRESSION/)
+  assert.match(slower.stderr, /regression: step 1 p90/)
+  const refused = [
+    [[['key', 'home']], ['--repeat', '10'], /baseline step 1 is key back, not key home/],
+    [[{ do: ['key', 'back'], settle: 1 }], ['--repeat', '10'], /baseline step 1 settles 0 s, not 1 s/],
+    [[['key', 'back']], [], /--repeat 1 against 10 baseline rounds cannot detect a change over 1 steps; use --repeat \d+/],
+    [[['key', 'back']], ['--repeat', '10', 'com.other'], /saved for com.example, not com.other/],
+    [[['key', 'back']], ['--repeat', '10', '--trace', join(dir, 't')], /--trace records one round/],
+  ]
+  for (const [steps, extra, error] of refused) {
+    writeFileSync(stepsFile, JSON.stringify(steps))
+    const pkg = extra.at(-1)?.startsWith('com.') ? extra.pop() : 'com.example'
+    const result = run(['run', stepsFile, '--package', pkg, '--baseline', base, ...extra])
+    assert.match(result.stderr, error)
+    assert.deepEqual(result.calls, [])
+  }
+  writeFileSync(stepsFile, JSON.stringify([['tap', 'Missing']]))
+  const failed = run(['run', stepsFile, '--package', 'com.example', '--repeat', '3', '--save', join(dir, 'lost.json')], { SAMPLE: sampleOut([1, 1], 1000, 5) })
+  assert.match(failed.stderr, /lost.json was not written/)
+})
+test('baseline comparison flags an 8 ms shift and rarely flags noise', () => {
+  let seed = 1
+  const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647
+  const noisy = (shift) => Array.from({ length: 10 }, () => Math.round(12 + shift + 3 * (rand() + rand() + rand() - 1.5)))
+  const verdicts = (shift) => Array.from({ length: 200 }, () =>
+    compare({ steps: [{ samples: { p90: noisy(0), janky: [], cpuMs: [], pssKb: [] } }] },
+      [{ args: ['key', 'back'], samples: { p90: noisy(shift), janky: [], cpuMs: [], pssKb: [] } }])[0].metrics[0].verdict)
+  assert.ok(verdicts(8).every((v) => v === 'regression'))
+  assert.ok(verdicts(0).filter((v) => v === 'regression').length < 10)
 })
 test('mcp run returns per-step JSON, and the measured steps on failure', () => {
   const messages = [

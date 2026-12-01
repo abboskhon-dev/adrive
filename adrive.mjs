@@ -48,7 +48,10 @@ const USAGE = `adrive: drive any Android app (release builds too) over adb. Devi
   perf [--package pkg] [--reset]           CPU by thread, memory, frame jank since last --reset
   audio [--package pkg] [--json]           the app's audio tracks: underruns, buffers, output thread
   run <steps.json|-> [--package pkg] [--trace out.perfetto-trace] [--json]
-                                 run steps like [["tap","Play"],{"do":["wait","Ready"],"settle":1}]; frames, CPU, PSS per step
+      [--repeat N] [--save base.json] [--baseline base.json]
+                                 run steps like [["tap","Play"],{"do":["wait","Ready"],"settle":1}]; frames, CPU, PSS per step.
+                                 --repeat runs them N times (start with a launch step); --save keeps the samples;
+                                 --baseline compares p90, janky, CPU and PSS per step and exits 1 on a regression
   open <url>                     open a deep link
   reload [--package pkg] [--port N]  reload a React Native debug app's JS through Metro (default port 8081),
                                  else through its dev menu; waits for the JS to restart
@@ -619,29 +622,119 @@ function formatStep(s) {
   return lines.join('\n')
 }
 
+// Smallest change worth flagging per metric, so tiny but significant shifts are ignored.
+const METRICS = { p90: { unit: 'ms', min: 2 }, janky: { unit: 'frames', min: 1 }, cpuMs: { unit: 'ms', min: 20 }, pssKb: { unit: 'KB', min: 2048 } }
+const metricsOf = (s) => ({ p90: s.frames.p90, janky: s.frames.janky, cpuMs: s.cpuMs, pssKb: s.pssKb })
+const median = (xs) => { const a = [...xs].sort((x, y) => x - y), m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2 }
+// One-sided Mann–Whitney U, normal approximation with tie and continuity correction: is b larger than a?
+function mannWhitney(a, b) {
+  const all = [...a.map((v) => [v, 0]), ...b.map((v) => [v, 1])].sort((x, y) => x[0] - y[0])
+  const ranks = new Array(all.length)
+  let ties = 0
+  for (let i = 0; i < all.length;) {
+    let j = i
+    while (j < all.length && all[j][0] === all[i][0]) j++
+    for (let k = i; k < j; k++) ranks[k] = (i + j + 1) / 2
+    ties += (j - i) ** 3 - (j - i)
+    i = j
+  }
+  const n1 = a.length, n2 = b.length, n = n1 + n2
+  const u = all.reduce((sum, [, g], k) => sum + (g ? ranks[k] : 0), 0) - n2 * (n2 + 1) / 2
+  const sd = Math.sqrt(n1 * n2 / 12 * (n + 1 - ties / (n * (n - 1))))
+  if (!sd) return 0.5
+  const z = (u - n1 * n2 / 2 - 0.5) / sd
+  return 0.5 * erfc(z / Math.SQRT2)
+}
+function erfc(x) {
+  const t = 1 / (1 + 0.5 * Math.abs(x))
+  const y = t * Math.exp(-x * x - 1.26551223 + t * (1.00002368 + t * (0.37409196 + t * (0.09678418 + t * (-0.18628806
+    + t * (0.27886807 + t * (-1.13520398 + t * (1.48851587 + t * (-0.82215223 + t * 0.17087277)))))))))
+  return x >= 0 ? y : 2 - y
+}
+// 95% bootstrap interval for the change in median; seeded to be reproducible.
+function bootstrap(a, b, rounds = 2000) {
+  let seed = 0x9e3779b9
+  const rand = () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t ^= t + Math.imul(t ^ (t >>> 7), 61 | t); return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
+  const pick = (xs) => xs.map(() => xs[Math.floor(rand() * xs.length)])
+  const diffs = Array.from({ length: rounds }, () => median(pick(b)) - median(pick(a))).sort((x, y) => x - y)
+  return [diffs[Math.floor(rounds * 0.025)], diffs[Math.ceil(rounds * 0.975) - 1]]
+}
+// Smallest one-sided p Mann–Whitney can give for these sample sizes.
+const minP = (n1, n2) => 0.5 * erfc((n1 * n2 / 2 - 0.5) / Math.sqrt(n1 * n2 * (n1 + n2 + 1) / 12) / Math.SQRT2)
+const alpha = (steps) => 0.05 / (steps * Object.keys(METRICS).length)
+function samplesOf(rounds, steps) {
+  return rounds[0].map((s, i) => ({ args: s.args, settle: steps[i].settle, samples: Object.fromEntries(Object.keys(METRICS).map((m) =>
+    [m, rounds.map((r) => metricsOf(r[i])[m]).filter((v) => v !== null && v !== undefined)])) }))
+}
+function readBaseline(file, steps, pkg, repeat) {
+  let base
+  try { base = JSON.parse(readFileSync(file, 'utf8')) } catch (e) { throw new Error(`cannot read baseline ${file}: ${e.message}`) }
+  if (base?.version !== 1 || !Array.isArray(base.steps)) throw new Error(`${file} is not an adrive run --save file`)
+  if (base.package !== pkg) throw new Error(`baseline was saved for ${base.package}, not ${pkg}`)
+  if (base.steps.length !== steps.length) throw new Error(`baseline has ${base.steps.length} steps, the run has ${steps.length}`)
+  steps.forEach((s, i) => {
+    if (label(base.steps[i].args ?? []) !== label(s.args)) throw new Error(`baseline step ${i + 1} is ${label(base.steps[i].args ?? [])}, not ${label(s.args)}`)
+    if ((base.steps[i].settle ?? 0) !== s.settle) throw new Error(`baseline step ${i + 1} settles ${base.steps[i].settle ?? 0} s, not ${s.settle} s`)
+  })
+  const saved = Number.isSafeInteger(base.repeat) ? base.repeat : 1
+  if (minP(saved, repeat) >= alpha(steps.length)) {
+    let need = 2
+    while (minP(saved, need) >= alpha(steps.length) && need < 1000) need++
+    throw new Error(minP(saved, 1000) >= alpha(steps.length)
+      ? `the baseline has ${saved} rounds, too few to detect a change over ${steps.length} steps; save it again with a higher --repeat`
+      : `--repeat ${repeat} against ${saved} baseline rounds cannot detect a change over ${steps.length} steps; use --repeat ${need} or more`)
+  }
+  return base
+}
+function compare(base, current) {
+  return current.map((s, i) => ({ step: i + 1, args: s.args, metrics: Object.entries(METRICS).map(([name, { unit, min }]) => {
+    const a = base.steps[i].samples?.[name] ?? [], b = s.samples[name]
+    if (minP(a.length, b.length) >= alpha(current.length)) return { name, unit, verdict: 'too few samples', base: a.length, now: b.length }
+    const [low, high] = bootstrap(a, b), change = median(b) - median(a)
+    const wins = a.reduce((n, x) => n + b.filter((y) => y > x).length - b.filter((y) => y < x).length, 0)
+    const delta = wins / (a.length * b.length), up = mannWhitney(a, b), down = mannWhitney(b, a)
+    const verdict = up < alpha(current.length) && change >= min && low > 0 ? 'regression'
+      : down < alpha(current.length) && -change >= min && high < 0 ? 'improvement' : 'no change'
+    return { name, unit, before: median(a), after: median(b), change, ci: [low, high], delta, p: Math.min(up, down), verdict }
+  }) }))
+}
+const signed = (x) => `${x >= 0 ? '+' : ''}${+x.toFixed(1)}`
+function formatComparison(c) {
+  return [`${c.step} ${label(c.args)}`, ...c.metrics.map((m) => m.verdict === 'too few samples'
+    ? `  ${m.name}: too few samples (${m.base} before, ${m.now} now)`
+    : `  ${m.name} ${+m.before.toFixed(1)} -> ${+m.after.toFixed(1)} ${m.unit} (${signed(m.change)}, 95% CI ${signed(m.ci[0])}..${signed(m.ci[1])}, delta ${m.delta.toFixed(2)}, p ${m.p.toPrecision(2)})${m.verdict === 'no change' ? '' : `  ${m.verdict.toUpperCase()}`}`)].join('\n')
+}
+
 // Settle reads would add accessibility work to the app's measured CPU and frames.
 let measuring = false
-async function runSteps(steps, pkg, trace, json) {
+async function runSteps(steps, pkg, trace, json, { repeat = 1, save, baseline } = {}) {
+  if (trace && repeat > 1) throw new Error('--trace records one round; drop --repeat or --trace')
+  const base = baseline && readBaseline(baseline, steps, pkg, repeat)
   const tracer = trace && startTrace(pkg)
   measuring = true
-  const results = []
+  const rounds = []
   let failure
   // Whatever fails, the trace is stopped and the steps measured so far are reported.
   try {
     let before = sample(pkg)
-    for (const [i, step] of steps.entries()) {
-      const start = Date.now(), output = [], print = console.log
-      let error
-      console.log = (...a) => output.push(a.join(' '))
-      try { await main(step.args) } catch (e) { error = e } finally { console.log = print }
-      await sleep(step.settle * 1000)
-      const ms = Date.now() - start
-      const after = sample(pkg)
-      results.push({ step: i + 1, args: step.args, ms, ...measure(before, after), frames: after.frames, pssKb: after.pss,
-        pssDeltaKb: after.pss && before.pss ? after.pss - before.pss : null, output: output.join('\n'), ...(error && { error: error.message }) })
-      if (!json) console.log(formatStep(results.at(-1)))
-      before = after
-      if (error) { failure = new Error(`step ${i + 1} failed: ${error.message}`); break }
+    for (let r = 0; r < repeat && !failure; r++) {
+      const results = []
+      rounds.push(results)
+      if (repeat > 1 && !json) console.log(`round ${r + 1}/${repeat}`)
+      for (const [i, step] of steps.entries()) {
+        const start = Date.now(), output = [], print = console.log
+        let error
+        console.log = (...a) => output.push(a.join(' '))
+        try { await main(step.args) } catch (e) { error = e } finally { console.log = print }
+        await sleep(step.settle * 1000)
+        const ms = Date.now() - start
+        const after = sample(pkg)
+        results.push({ step: i + 1, args: step.args, ms, ...measure(before, after), frames: after.frames, pssKb: after.pss,
+          pssDeltaKb: after.pss && before.pss ? after.pss - before.pss : null, output: output.join('\n'), ...(error && { error: error.message }) })
+        if (!json && (repeat === 1 || error)) console.log(formatStep(results.at(-1)))
+        before = after
+        if (error) { failure = new Error(`step ${i + 1} failed${repeat > 1 ? ` in round ${r + 1}` : ''}: ${error.message}`); break }
+      }
     }
   } catch (e) { failure = e }
   measuring = false
@@ -651,9 +744,23 @@ async function runSteps(steps, pkg, trace, json) {
       trace = null
     }
   }
-  if (json) console.log(JSON.stringify({ package: pkg, steps: results, ...(trace && { trace }) }))
+  let comparison
+  if (!failure) {
+    const samples = samplesOf(rounds, steps)
+    if (save) writeFileSync(save, JSON.stringify({ version: 1, package: pkg, repeat, steps: samples }, null, 1) + '\n')
+    if (base) comparison = compare(base, samples)
+    if (!json && repeat > 1 && !base) for (const [i, s] of samples.entries()) {
+      console.log(`${i + 1} ${label(s.args)}  median of ${repeat}: `
+        + Object.entries(METRICS).map(([m, { unit }]) => `${m} ${s.samples[m].length ? +median(s.samples[m]).toFixed(1) : '-'} ${unit}`).join(', '))
+    }
+    if (!json && comparison) console.log(comparison.map(formatComparison).join('\n'))
+  }
+  if (json) console.log(JSON.stringify({ package: pkg, ...(repeat > 1 ? { rounds } : { steps: rounds[0] ?? [] }), ...(comparison && { comparison }), ...(trace && { trace }) }))
   else if (trace) console.log(`trace: ${trace}`)
+  if (failure && save) failure.message += `; ${save} was not written`
   if (failure) throw failure
+  const worse = comparison?.flatMap((c) => c.metrics.filter((m) => m.verdict === 'regression').map((m) => `step ${c.step} ${m.name}`)) ?? []
+  if (worse.length) throw new Error(`regression: ${worse.join(', ')}`)
 }
 
 // AudioFlinger column titles that span two whitespace-separated words.
@@ -816,7 +923,7 @@ async function main([cmd, ...raw]) {
   if (cmd === 'audio') allowed['--json'] = false
   if (cmd === 'log') allowed['--lines'] = true
   if (cmd === 'perf') allowed['--reset'] = false
-  if (cmd === 'run') Object.assign(allowed, { '--package': true, '--trace': true, '--json': false })
+  if (cmd === 'run') Object.assign(allowed, { '--package': true, '--trace': true, '--json': false, '--repeat': true, '--save': true, '--baseline': true })
   if (ACTIONS.has(cmd)) Object.assign(allowed, { '--quiet': false, '--json': false })
   if (cmd === 'type') Object.assign(allowed, { '--append': false, '--keys': false })
   if (cmd === 'reload') Object.assign(allowed, { '--package': true, '--port': true })
@@ -918,9 +1025,10 @@ async function main([cmd, ...raw]) {
       return console.log(formatAudio(pkg, pids, threads))
     }
     case 'run': {
-      arity(args, 1, 1, 'run <steps.json|-> [--package pkg] [--trace out.perfetto-trace] [--json]')
+      arity(args, 1, 1, 'run <steps.json|-> [--package pkg] [--trace file] [--json] [--repeat N] [--save file] [--baseline file]')
       const steps = parseSteps(readFileSync(args[0] === '-' ? 0 : args[0], 'utf8'))
-      return runSteps(steps, pkgArg(flags['--package']), flags['--trace'], !!flags['--json'])
+      const repeat = number(flags['--repeat'] ?? 1, '--repeat', 1)
+      return runSteps(steps, pkgArg(flags['--package']), flags['--trace'], !!flags['--json'], { repeat, save: flags['--save'], baseline: flags['--baseline'] })
     }
     case 'open':
       arity(args, 1, 1, 'open <url>')
@@ -959,7 +1067,7 @@ async function main([cmd, ...raw]) {
   }
 }
 
-export { main, adb, quote, formatNode, parseAudio, parseSteps, runSteps, pkgArg }
+export { main, adb, quote, formatNode, parseAudio, parseSteps, runSteps, pkgArg, compare }
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main(process.argv.slice(2)).catch((e) => {
     console.error(String(e.message).trim())
