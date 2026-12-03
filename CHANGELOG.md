@@ -5,6 +5,8 @@ release retitles it `## <version> — <date>`.
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-03
+
 ### Fixed
 
 - **A helper that loses UiAutomation retries instead of failing**

@@ -1,6 +1,6 @@
 {
   "name": "adb-drive",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Inspect and drive Android apps over adb, release builds included",
   "keywords": ["android", "adb", "automation", "accessibility", "cli", "mcp"],
   "type": "module",
