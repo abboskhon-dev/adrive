@@ -861,7 +861,7 @@ function parseMedia(dump, pkg, now) {
     const ago = updated === null ? null : Math.max(0, now - updated)
     const known = position !== null && position >= 0 && ago !== null && (!moving || speed !== null)
     const header = line.trim(), at = header.indexOf(` ${pkg}/`)
-    sessions.push({ tag: header.slice(at + pkg.length + 2, header.lastIndexOf(' (userId=')), active: field(/^\s*active=(\w+)/) === 'true',
+    sessions.push({ tag: header.slice(0, at), active: field(/^\s*active=(\w+)/) === 'true',
       state: Number.isFinite(code) ? PLAYBACK_STATES[code] ?? String(code) : null,
       position: known ? position : null, speed, updated, ago,
       current: known ? Math.max(0, Math.round(position + (moving ? ago * speed : 0))) : null,
