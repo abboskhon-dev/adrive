@@ -16,6 +16,8 @@ release retitles it `## <version> — <date>`.
 
 ### Added
 
+- **`media` reads the playback position in ms** (#42)
+  - Prints the app's media session state, speed and position, carried forward to now while it plays.
 - **`run --baseline` catches perf regressions** (#26)
   - `--repeat N` runs the steps N times, `--save` keeps the samples, and `--baseline` flags a step whose p90, janky frames, CPU or PSS got significantly worse, exiting 1.
 - **`reload` for React Native debug builds** (#43)

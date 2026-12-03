@@ -47,6 +47,7 @@ const USAGE = `adrive: drive any Android app (release builds too) over adb. Devi
   crash [--package pkg]                    last crash / ANR stack traces
   perf [--package pkg] [--reset]           CPU by thread, memory, frame jank since last --reset
   audio [--package pkg] [--json]           the app's audio tracks: underruns, buffers, output thread
+  media [--package pkg] [--json]           the app's media session: state, position in ms, speed
   run <steps.json|-> [--package pkg] [--trace out.perfetto-trace] [--json]
       [--repeat N] [--save base.json] [--baseline base.json]
                                  run steps like [["tap","Play"],{"do":["wait","Ready"],"settle":1}]; frames, CPU, PSS per step.
@@ -835,6 +836,46 @@ function formatAudio(pkg, pids, threads) {
   return lines.join('\n')
 }
 
+const PLAYBACK_STATES = ['NONE', 'STOPPED', 'PAUSED', 'PLAYING', 'FAST_FORWARDING', 'REWINDING', 'BUFFERING', 'ERROR',
+  'CONNECTING', 'SKIPPING_TO_PREVIOUS', 'SKIPPING_TO_NEXT', 'SKIPPING_TO_QUEUE_ITEM']
+// `now` is elapsedRealtime in ms, the clock PlaybackState's `updated` uses.
+function parseMedia(dump, pkg, now) {
+  const lines = dump.split('\n'), sessions = [], seen = new Set()
+  const indent = (l) => l.match(/^\s*/)[0].length
+  lines.forEach((line, i) => {
+    if (!/^\s*ownerPid=/.test(lines[i + 1] ?? '')) return
+    const block = []
+    for (let j = i + 1; j < lines.length && lines[j].trim() && indent(lines[j]) > indent(line); j++) block.push(lines[j])
+    const key = [line.trim(), ...block].join('\n')
+    if (seen.has(key)) return
+    seen.add(key)
+    const field = (re) => block.map((l) => l.match(re)?.[1]).find((v) => v !== undefined)
+    if (field(/^\s*package=(\S+)/) !== pkg) return
+    const state = field(/^\s*state=PlaybackState \{(.*)\}/)
+    const value = (k) => state?.match(new RegExp(`(?:^|, )${k}=([^,]*)`))?.[1]
+    const code = Number(value('state')?.match(/(\d+)\)?$/)?.[1] ?? NaN)
+    const num = (k) => { const v = Number(value(k) || NaN); return Number.isFinite(v) ? v : null }
+    const position = num('position'), speed = num('speed'), updated = num('updated')
+    const moving = [3, 4, 5].includes(code)
+    // /proc/uptime has 10 ms steps, so an update just before the read can look like it is in the future.
+    const ago = updated === null ? null : Math.max(0, now - updated)
+    const known = position !== null && position >= 0 && ago !== null && (!moving || speed !== null)
+    const header = line.trim(), at = header.indexOf(` ${pkg}/`)
+    sessions.push({ tag: header.slice(0, at), active: field(/^\s*active=(\w+)/) === 'true',
+      state: Number.isFinite(code) ? PLAYBACK_STATES[code] ?? String(code) : null,
+      position: known ? position : null, speed, updated, ago,
+      current: known ? Math.max(0, Math.round(position + (moving ? ago * speed : 0))) : null,
+      metadata: field(/^\s*metadata: size=\d+, description=(.*)/) ?? null })
+  })
+  return sessions
+}
+function formatMedia(pkg, sessions) {
+  if (!sessions.length) return `${pkg}: no media session`
+  return sessions.map((s) => `${s.tag}${s.active ? '' : ' (inactive)'} ${s.state ?? 'no state'}`
+    + (s.current === null ? '' : `, position ${s.current} ms (${s.position} ms reported ${s.ago} ms ago), speed ${s.speed}`)
+    + (s.metadata && s.metadata !== 'null' ? `\n  ${s.metadata}` : '')).join('\n')
+}
+
 const nthFlag = (flags) => flags['--nth'] === undefined ? undefined : number(flags['--nth'], '--nth')
 // Returns the line to print, or null.
 async function act(cmd, args, flags, windows, ready = async () => {}) {
@@ -922,8 +963,8 @@ async function main([cmd, ...raw]) {
   if (['tap', 'longpress', 'slide'].includes(cmd)) allowed['--nth'] = true
   if (cmd === 'look') Object.assign(allowed, { '--windows': false, '--wait': true })
   if (cmd === 'ui') Object.assign(allowed, { '--all': false, '--windows': false, '--json': false, '--wait': true })
-  if (['log', 'crash', 'perf', 'audio'].includes(cmd)) allowed['--package'] = true
-  if (cmd === 'audio') allowed['--json'] = false
+  if (['log', 'crash', 'perf', 'audio', 'media'].includes(cmd)) allowed['--package'] = true
+  if (['audio', 'media'].includes(cmd)) allowed['--json'] = false
   if (cmd === 'log') allowed['--lines'] = true
   if (cmd === 'perf') allowed['--reset'] = false
   if (cmd === 'run') Object.assign(allowed, { '--package': true, '--trace': true, '--json': false, '--repeat': true, '--save': true, '--baseline': true })
@@ -1027,6 +1068,16 @@ async function main([cmd, ...raw]) {
       if (flags['--json']) return console.log(JSON.stringify({ package: pkg, pids, threads }))
       return console.log(formatAudio(pkg, pids, threads))
     }
+    case 'media': {
+      arity(args, 0, 0, 'media [--package pkg] [--json]')
+      const pkg = pkgArg(flags['--package'])
+      const out = sh('dumpsys media_session; echo; cat /proc/uptime')
+      const now = Math.round(Number(out.trim().split('\n').at(-1).split(' ')[0]) * 1000)
+      if (!Number.isFinite(now)) throw new Error('could not read the device uptime')
+      const sessions = parseMedia(out, pkg, now)
+      if (flags['--json']) return console.log(JSON.stringify({ package: pkg, now, sessions }))
+      return console.log(formatMedia(pkg, sessions))
+    }
     case 'run': {
       arity(args, 1, 1, 'run <steps.json|-> [--package pkg] [--trace file] [--json] [--repeat N] [--save file] [--baseline file]')
       const steps = parseSteps(readFileSync(args[0] === '-' ? 0 : args[0], 'utf8'))
@@ -1070,7 +1121,7 @@ async function main([cmd, ...raw]) {
   }
 }
 
-export { main, adb, quote, formatNode, parseAudio, parseSteps, runSteps, pkgArg, compare }
+export { main, adb, quote, formatNode, parseAudio, parseMedia, parseSteps, runSteps, pkgArg, compare }
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main(process.argv.slice(2)).catch((e) => {
     console.error(String(e.message).trim())
