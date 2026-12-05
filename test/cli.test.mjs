@@ -7,7 +7,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { createServer as createHttpServer } from 'node:http'
 import { createHash } from 'node:crypto'
-import { quote, compare } from '../adrive.mjs'
+import { quote, compare, tallyUnderruns } from '../adrive.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'adrive-test-'))
 after(() => rmSync(dir, { recursive: true, force: true }))
@@ -59,7 +59,11 @@ else if (cmd === 'date +%s') process.stdout.write('1700000000\\n');
 else if (cmd === 'dumpsys window displays') process.stdout.write(process.env.DISPLAYS || '');
 else if (cmd === 'wm size') process.stdout.write(process.env.WM_SIZE || '');
 else if (cmd === 'dumpsys media_session; echo; cat /proc/uptime') process.stdout.write((process.env.MEDIA || '') + '\\n1000.50 900.00\\n');
-else if (cmd === "'dumpsys' 'media.audio_flinger'") process.stdout.write(process.env.AUDIO || '');
+else if (cmd === "'dumpsys' 'media.audio_flinger'") {
+  const n = Number(fs.existsSync(process.env.CALLS + '.a') ? fs.readFileSync(process.env.CALLS + '.a', 'utf8') : 0);
+  fs.writeFileSync(process.env.CALLS + '.a', String(n + 1));
+  process.stdout.write(process.env['AUDIO' + n] ?? process.env.AUDIO ?? '');
+}
 else if (cmd.startsWith('p=$(pidof')) {
   const n = Number(fs.existsSync(process.env.CALLS + '.n') ? fs.readFileSync(process.env.CALLS + '.n', 'utf8') : 0);
   fs.writeFileSync(process.env.CALLS + '.n', String(n + 1));
@@ -81,6 +85,7 @@ function run(args, extra = {}, timeout = 5000) {
   rmSync(`${callsFile}.d`, { force: true })
   rmSync(`${callsFile}.alive`, { force: true })
   rmSync(`${callsFile}.js`, { force: true })
+  rmSync(`${callsFile}.a`, { force: true })
   const result = spawnSync(process.execPath, [join(dir, 'adrive.mjs'), ...args], {
     encoding: 'utf8', timeout, env: environment(extra) })
   return { ...result, calls: recorded() }
@@ -220,6 +225,73 @@ test('audio reports only the app\'s tracks, live and closed with underruns', () 
   const text = ok(run(['audio', '--package', 'com.example'], { AUDIO })).stdout
   assert.match(text, /08:25:37.718 track 454 .*underrun frames 2530 \(57.4 ms\)/)
   assert.doesNotMatch(text, /track 455|track 318/)
+})
+
+const TRACKS = '    Type     Id Active Client Session Port Id S  Flags   Format Chn mask  SRate ST Usg CT  G db  L dB  R dB  VS dB   Server FrmCnt  FrmRdy F Underruns  Flushed BitPerfect InternalMute   Latency'
+const trackLine = (id, { active = 'yes', type = '', st = '3', gain = '0', own = '0', under = '0', internal = 'false' } = {}) =>
+  `      ${type} ${id}  ${active}  1234  3753  339 A  0x000 00000001 00000003  48000  ${st}   1  2  ${gain}  ${own}  ${own}  0  0195FB40  3848  1928 f  ${under}  0  false  ${internal}  45.37 k`
+const mixer = (header, rows, head = []) => ['Output thread 0xb4, name AudioOut_15, tid 1645, type 0 (MIXER):', '  Standby: no', '  Sample rate: 48000 Hz',
+  ...head, `  ${rows.length} Tracks of which ${rows.length} are active`, header, ...rows].join('\n')
+const VOLUMES = ['  Master volume: 1.000000', '  Master mute: off', '  Stream volumes in dB: 0:-4, 3:-34, 5:-inf']
+
+test('audio marks the track that is heard and says why another is muted', () => {
+  const AUDIO = mixer(TRACKS, [trackLine(1), trackLine(2, { type: 'F1 S', gain: '-inf', own: '-inf' }), trackLine(3, { st: '5' }),
+    trackLine(4, { gain: '-inf' }), trackLine(5, { internal: 'true' }), trackLine(6, { active: 'no', gain: '-inf' }), trackLine(7, { under: '960*' })], VOLUMES)
+  const { threads: [{ tracks }] } = JSON.parse(ok(run(['audio', '--package', 'com.example', '--json'], { AUDIO })).stdout)
+  assert.deepEqual(tracks.map((t) => [t.id, t.audible, t.muted, t.gainDb, t.streamDb]), [[1, true, null, 0, -34], [2, false, 'track', null, -34],
+    [3, false, 'stream', 0, null], [4, false, 'mixer', null, -34], [5, false, 'internal', 0, -34], [6, false, null, null, -34], [7, true, null, 0, -34]])
+  assert.equal(tracks[6].underruns, 960)
+  const text = ok(run(['audio', '--package', 'com.example'], { AUDIO })).stdout
+  assert.match(text, /track 1 active, audible \(stream -34 dB\), 48000 Hz/)
+  assert.match(text, /track 2 active, muted \(track volume 0\)/)
+  assert.match(text, /track 3 active, muted \(stream muted or volume 0\)/)
+  assert.match(text, /track 4 active, muted \(mixer gain 0\)/)
+  assert.match(text, /track 5 active, muted \(muted by the system\)/)
+  assert.match(text, /track 6 idle, 48000 Hz/)
+  assert.match(text, /track 7 .*underrun frames 960 \(20.0 ms\)/)
+  const master = JSON.parse(ok(run(['audio', '--package', 'com.example', '--json'], { AUDIO: mixer(TRACKS, [trackLine(1)], ['  Master mute: on']) })).stdout)
+  assert.deepEqual(master.threads[0].tracks.map((t) => [t.audible, t.muted]), [[false, 'master']])
+})
+
+test('audio reads the Android 17 table, with the client as pid/uid and a port volume per track', () => {
+  const header = '    Type     Id Active Client(pid/uid) Session Port Id S  Flags   Format Chn mask  SRate ST Usg CT  G db  L dB  R dB  VS dB  PortVol dB  PortMuted   Server FrmCnt  FrmRdy F Underruns  Flushed BitPerfect InternalMute   Latency'
+  const row = (id, own, port, muted, under) => `             ${id}    yes    1234/  10234       9      15 A  0x001 00000001 00000003  48000  3   1  2   -33     ${own}     ${own}     0          ${port}      ${muted} 0008BDC0   4800    3712 A    ${under}        0      false        false  167.59 t`
+  const AUDIO = mixer(header, [row(55, '0', '-33', 'false', '116044'), row(56, '-inf', '-33', 'false', '0'), row(57, '0', '-33', 'true', '0'), row(58, '0', '-inf', 'false', '0')])
+  const { threads: [{ tracks }] } = JSON.parse(ok(run(['audio', '--package', 'com.example', '--json'], { AUDIO })).stdout)
+  assert.deepEqual(tracks.map((t) => [t.id, t.client, t.underruns, t.audible, t.muted, t.streamDb]),
+    [[55, 1234, 116044, true, null, -33], [56, 1234, 0, false, 'track', -33], [57, 1234, 0, false, 'stream', null], [58, 1234, 0, false, 'stream', null]])
+})
+
+test('audio falls back to the track\'s own volume, and says nothing without volume columns', () => {
+  const noGain = '    Type     Id Active Client Session Port Id S  Flags   Format Chn mask  SRate ST Usg CT  L dB  R dB  VS dB   Server FrmCnt  FrmRdy F Underruns  Flushed'
+  const row = (id, own) => `      ${id}  yes  1234  3753  339 A  0x000 00000001 00000003  48000  3   1  2  ${own}  ${own}  0  0195FB40  3848  1928 f  0  0`
+  const own = JSON.parse(ok(run(['audio', '--package', 'com.example', '--json'], { AUDIO: mixer(noGain, [row(1, '0'), row(2, '-inf')]) })).stdout)
+  assert.deepEqual(own.threads[0].tracks.map((t) => [t.audible, t.muted, t.gainDb]), [[true, null, null], [false, 'track', null]])
+  const bare = '    Type     Id Active Client Session Port Id S  Flags   Format Chn mask  SRate ST Usg CT   Server FrmCnt  FrmRdy F Underruns  Flushed'
+  const AUDIO = mixer(bare, ['      1  yes  1234  3753  339 A  0x000 00000001 00000003  48000  3   1  2  0195FB40  3848  1928 f  0  0'])
+  const none = JSON.parse(ok(run(['audio', '--package', 'com.example', '--json'], { AUDIO })).stdout)
+  assert.deepEqual(none.threads[0].tracks.map((t) => [t.audible, t.muted, t.gainDb]), [[null, null, null]])
+  assert.match(ok(run(['audio', '--package', 'com.example'], { AUDIO })).stdout, /track 1 active, 48000 Hz/)
+})
+
+test('audio with seconds reports what each track gained in that time', () => {
+  const env = { AUDIO0: mixer(TRACKS, [trackLine(1, { under: '100' }), trackLine(2)]), AUDIO: mixer(TRACKS, [trackLine(1, { under: '580' }), trackLine(2)]) }
+  const json = JSON.parse(ok(run(['audio', '1', '--package', 'com.example', '--json'], env)).stdout)
+  assert.equal(json.seconds, 1)
+  assert.deepEqual(json.threads[0].tracks.map((t) => t.window), [{ underruns: 480, dropouts: 1 }, { underruns: 0, dropouts: 0 }])
+  const text = ok(run(['audio', '1', '--package', 'com.example'], env)).stdout
+  assert.match(text, /track 1 .*underrun frames 580 \(12.1 ms\); in 1 s: \+480 underrun frames \(10.0 ms\), 1 dropout$/m)
+  assert.match(text, /track 2 .*; in 1 s: no underruns$/m)
+  const late = { AUDIO0: mixer(TRACKS, [trackLine(1)]), AUDIO: mixer(TRACKS, [trackLine(1), trackLine(2, { under: '2000' })]) }
+  const opened = JSON.parse(ok(run(['audio', '1', '--package', 'com.example', '--json'], late)).stdout)
+  assert.deepEqual(opened.threads[0].tracks.map((t) => t.window), [{ underruns: 0, dropouts: 0 }, { underruns: 2000, dropouts: 1 }])
+  assert.match(run(['audio', '0', '--package', 'com.example']).stderr, /seconds must be a finite number >= 1/)
+})
+
+test('a dropout is a run of reads in which underrun frames rose', () => {
+  const seen = new Map()
+  const read = (underruns, i) => tallyUnderruns(seen, [{ name: 'AudioOut_15', tracks: [{ id: 1, underruns }] }], i === 0)[0].tracks[0].window
+  assert.deepEqual([50, 50, 150, 250, 250, 300].map(read).at(-1), { underruns: 250, dropouts: 2 })
 })
 
 test('media reads the app\'s session and extrapolates the playing position', () => {
