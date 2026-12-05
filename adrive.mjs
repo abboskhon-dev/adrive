@@ -46,7 +46,8 @@ const USAGE = `adrive: drive any Android app (release builds too) over adb. Devi
   log-clear                      clear logcat, to read only what happens next
   crash [--package pkg]                    last crash / ANR stack traces
   perf [--package pkg] [--reset]           CPU by thread, memory, frame jank since last --reset
-  audio [--package pkg] [--json]           the app's audio tracks: underruns, buffers, output thread
+  audio [seconds] [--package pkg] [--json] the app's audio tracks: which are audible, underruns, buffers, output thread;
+                                 with seconds, the underrun frames and dropouts each track gained in that time
   media [--package pkg] [--json]           the app's media session: state, position in ms, speed
   run <steps.json|-> [--package pkg] [--trace out.perfetto-trace] [--json]
       [--repeat N] [--save base.json] [--baseline base.json]
@@ -768,10 +769,10 @@ async function runSteps(steps, pkg, trace, json, { repeat = 1, save, baseline } 
 }
 
 // AudioFlinger column titles that span two whitespace-separated words.
-const SPLIT_TITLES = new Set(['Port Id', 'Chn mask', 'G db', 'L dB', 'R dB', 'VS dB', 'L Vol', 'R Vol'])
+const SPLIT_TITLES = new Set(['Port Id', 'Chn mask', 'G db', 'L dB', 'R dB', 'VS dB', 'PortVol dB', 'L Vol', 'R Vol'])
 function columns(header) {
   const out = []
-  for (const word of header.trim().split(/\s+/)) {
+  for (const word of header.trim().replace('Client(pid/uid)', 'Client').split(/\s+/)) {
     if (out.length && SPLIT_TITLES.has(`${out.at(-1)} ${word}`)) out[out.length - 1] += ` ${word}`
     else out.push(word)
   }
@@ -779,15 +780,33 @@ function columns(header) {
 }
 // Rows omit Type for normal tracks, so columns are aligned on the Active yes/no cell.
 function trackRow(line, cols) {
-  const words = line.trim().split(/\s+/)
+  // Android 17 prints the client as "pid/  uid".
+  const words = line.trim().replace(/(\d+)\/\s+(\d+)/, '$1/$2').split(/\s+/)
   const active = words.findIndex((w) => w === 'yes' || w === 'no')
   const at = cols.indexOf('Active')
   if (active < 1 || at < 1) return null
-  const cell = (name) => words[active + cols.indexOf(name) - at]
-  const num = (name) => { const v = Number(cell(name)); return Number.isFinite(v) ? v : null }
+  const cell = (name) => cols.includes(name) ? words[active + cols.indexOf(name) - at] : undefined
+  // FrmCnt and Underruns can carry a status character glued to the number, like "960*".
+  const num = (name) => { const v = parseInt(cell(name), 10); return Number.isFinite(v) ? v : null }
+  const db = (name) => cell(name) === '-inf' ? -Infinity : (Number.isFinite(parseFloat(cell(name))) ? parseFloat(cell(name)) : null)
+  const own = [db('L dB'), db('R dB')].filter((v) => v !== null)
   return { id: num('Id'), active: cell('Active') === 'yes', client: num('Client'), state: cell('S'),
-    flags: cell('Flags'), rate: num('SRate'), frames: num('FrmCnt'), underruns: num('Underruns') }
+    flags: cell('Flags'), rate: num('SRate'), frames: num('FrmCnt'), underruns: num('Underruns'),
+    volume: { stream: num('ST'), gain: db('G db'), own: own.length ? Math.max(...own) : null, internal: cell('InternalMute') === 'true',
+      port: db('PortVol dB'), portMuted: cell('PortMuted') === 'true' } }
 }
+// Some devices leave the stream volume out of "G db", so it is checked too: per thread, or per track from Android 17.
+function hearing({ volume: v, ...row }, streams, masterMuted) {
+  const streamDb = v.portMuted ? -Infinity : streams.get(v.stream) ?? v.port
+  const finite = (db) => Number.isFinite(db) ? db : null
+  const out = { ...row, gainDb: finite(v.gain), streamDb: finite(streamDb), muted: null, audible: null }
+  if (v.gain === null && v.own === null && streamDb === null) return out
+  out.muted = !row.active ? null : v.internal ? 'internal' : v.own === -Infinity ? 'track'
+    : streamDb === -Infinity ? 'stream' : masterMuted ? 'master' : v.gain === -Infinity ? 'mixer' : null
+  out.audible = row.active && !out.muted
+  return out
+}
+const MUTED_BY = { internal: 'muted by the system', track: 'track volume 0', stream: 'stream muted or volume 0', master: 'master mute', mixer: 'mixer gain 0' }
 function parseAudio(dump, pids) {
   const threads = []
   for (const block of dump.split(/^(?=\S.* thread 0x[0-9a-f]+, name )/m)) {
@@ -796,6 +815,9 @@ function parseAudio(dump, pids) {
     const field = (re) => block.match(re)?.[1]
     const header = block.split('\n').find((l) => /\bActive\b/.test(l) && /\bUnderruns\b/.test(l))
     const cols = header ? columns(header) : []
+    const streams = new Map([...(field(/Stream volumes in dB: (.*)/) ?? '').matchAll(/(\d+):(-inf|-?[\d.]+)/g)]
+      .map(([, st, db]) => [+st, db === '-inf' ? -Infinity : +db]))
+    const masterMuted = field(/Master mute: (\w+)/) === 'on' || Number(field(/Master volume: ([\d.]+)/) ?? 1) === 0
     const tracks = [], history = new Map()
     let inLog = false
     for (const line of block.split('\n')) {
@@ -803,8 +825,9 @@ function parseAudio(dump, pids) {
       if (!cols.length || line === header) continue
       const event = inLog && line.match(/^\s*(\d\d-\d\d \S+) (\S+)/)
       if (inLog && !event) continue
-      const row = trackRow(event ? line.slice(line.indexOf(')') + 1) : line, cols)
-      if (!row || row.id === null || !pids.includes(row.client)) continue
+      const raw = trackRow(event ? line.slice(line.indexOf(')') + 1) : line, cols)
+      if (!raw || raw.id === null || !pids.includes(raw.client)) continue
+      const row = hearing(raw, streams, masterMuted)
       if (event) history.set(row.id, { ...row, time: event[1], event: event[2] })
       else tracks.push(row)
     }
@@ -820,9 +843,35 @@ function parseAudio(dump, pids) {
   }
   return threads
 }
-function formatAudio(pkg, pids, threads) {
+// A dropout is a run of consecutive reads in which a track's underrun frames rose; tracks opened after the first read count from 0.
+function tallyUnderruns(seen, threads, first) {
+  for (const th of threads) for (const t of th.tracks) {
+    const key = `${th.name}/${t.id}`, start = first ? t.underruns : 0
+    const was = seen.get(key) ?? { base: start, last: start, dropouts: 0, rising: false }
+    const rising = t.underruns > was.last
+    const now = { base: was.base, last: t.underruns, dropouts: was.dropouts + (rising && !was.rising ? 1 : 0), rising }
+    seen.set(key, now)
+    t.window = { underruns: t.underruns - now.base, dropouts: now.dropouts }
+  }
+  return threads
+}
+// Gaps closer together than one dump plus 250 ms count as one dropout.
+async function watchAudio(read, seconds) {
+  const seen = new Map(), end = Date.now() + seconds * 1000
+  tallyUnderruns(seen, read(), true)
+  for (;;) {
+    await sleep(Math.min(250, Math.max(0, end - Date.now())))
+    const threads = tallyUnderruns(seen, read(), false)
+    if (Date.now() >= end) return threads
+  }
+}
+function formatAudio(pkg, pids, threads, seconds) {
   const ms = (t) => t.rate && t.underruns ? ` (${(t.underruns / t.rate * 1000).toFixed(1)} ms)` : ''
-  const track = (t) => `track ${t.id} ${t.active ? 'active' : 'idle'} ${t.rate} Hz, buffer ${t.frames} frames, flags ${t.flags}, underrun frames ${t.underruns}${ms(t)}`
+  const heard = (t) => t.audible ? `, audible${t.streamDb ? ` (stream ${t.streamDb} dB)` : ''}` : t.muted ? `, muted (${MUTED_BY[t.muted]})` : ''
+  const gained = (t) => !t.window ? '' : t.window.underruns
+    ? `; in ${seconds} s: +${t.window.underruns} underrun frames${ms({ rate: t.rate, underruns: t.window.underruns })}, ${t.window.dropouts} ${t.window.dropouts === 1 ? 'dropout' : 'dropouts'}`
+    : `; in ${seconds} s: no underruns`
+  const track = (t) => `track ${t.id} ${t.active ? 'active' : 'idle'}${heard(t)}, ${t.rate} Hz, buffer ${t.frames} frames, flags ${t.flags}, underrun frames ${t.underruns}${ms(t)}${gained(t)}`
   const lines = [`${pkg} pid ${pids.join(',')}`]
   if (!threads.length) lines.push('no audio tracks from this process')
   for (const th of threads) {
@@ -1060,13 +1109,15 @@ async function main([cmd, ...raw]) {
       return console.log(perf(pkg))
     }
     case 'audio': {
-      arity(args, 0, 0, 'audio [--package pkg] [--json]')
+      arity(args, 0, 1, 'audio [seconds] [--package pkg] [--json]')
+      const seconds = args[0] === undefined ? undefined : number(args[0], 'seconds', 1, false)
       const pkg = pkgArg(flags['--package'])
       const pids = sh(`pidof ${quote(pkg)}; true`).trim().split(/\s+/).filter((p) => /^\d+$/.test(p)).map(Number)
       if (!pids.length) throw new Error(`${pkg} is not running`)
-      const threads = parseAudio(shell('dumpsys', 'media.audio_flinger'), pids)
-      if (flags['--json']) return console.log(JSON.stringify({ package: pkg, pids, threads }))
-      return console.log(formatAudio(pkg, pids, threads))
+      const read = () => parseAudio(shell('dumpsys', 'media.audio_flinger'), pids)
+      const threads = seconds ? await watchAudio(read, seconds) : read()
+      if (flags['--json']) return console.log(JSON.stringify({ package: pkg, pids, ...(seconds && { seconds }), threads }))
+      return console.log(formatAudio(pkg, pids, threads, seconds))
     }
     case 'media': {
       arity(args, 0, 0, 'media [--package pkg] [--json]')
@@ -1121,7 +1172,7 @@ async function main([cmd, ...raw]) {
   }
 }
 
-export { main, adb, quote, formatNode, parseAudio, parseMedia, parseSteps, runSteps, pkgArg, compare }
+export { main, adb, quote, formatNode, parseAudio, tallyUnderruns, parseMedia, parseSteps, runSteps, pkgArg, compare }
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main(process.argv.slice(2)).catch((e) => {
     console.error(String(e.message).trim())

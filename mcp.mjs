@@ -139,9 +139,9 @@ const TOOLS = {
     argv: (a) => ['perf', ...opt(a.package, '--package'), ...flag(a.reset, '--reset')],
   },
   audio: {
-    description: 'The app\'s audio tracks: underruns, buffer sizes, output thread.',
-    props: { package: pkg, json: bool('Return structured JSON') },
-    argv: (a) => ['audio', ...opt(a.package, '--package'), ...flag(a.json, '--json')],
+    description: 'The app\'s audio tracks: which are audible or muted, underruns, buffer sizes, output thread.',
+    props: { package: pkg, seconds: { ...num('Keep reading for this long and report the underrun frames and dropouts each track gained'), maximum: 60 }, json: bool('Return structured JSON') },
+    argv: (a) => ['audio', ...(a.seconds === undefined ? [] : [String(a.seconds)]), ...opt(a.package, '--package'), ...flag(a.json, '--json')],
     readOnly: true,
   },
   media: {

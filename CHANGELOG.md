@@ -5,6 +5,17 @@ release retitles it `## <version> — <date>`.
 
 ## Unreleased
 
+### Added
+
+- **`audio` says which track is heard and counts dropouts** (#41)
+  - Each active track is marked audible, or muted by track volume, stream volume, master mute, the system or mixer gain.
+  - `audio 30` reports the underrun frames and dropouts each track gained in 30 s; the MCP tool takes `seconds`.
+
+### Fixed
+
+- **`audio` finds the app's tracks on Android 17**
+  - It printed "no audio tracks" because the client column changed to `pid/uid`.
+
 ## 0.2.0 — 2026-12-03
 
 ### Fixed
