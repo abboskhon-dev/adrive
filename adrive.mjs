@@ -2,11 +2,12 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { request as httpRequest } from 'node:http'
-import { mkdirSync, readFileSync, writeFileSync, realpathSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { connect } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { deflateSync, inflateSync } from 'node:zlib'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const localDex = join(here, 'helper/build/classes.dex')
@@ -53,10 +54,12 @@ const USAGE = `adrive: drive any Android app (release builds too) over adb. Devi
                                  with seconds, the underrun frames and dropouts each track gained in that time
   media [--package pkg] [--json]           the app's media session: state, position in ms, speed
   run <steps.json|-> [--package pkg] [--trace out.perfetto-trace] [--json]
-      [--repeat N] [--save base.json] [--baseline base.json]
+      [--repeat N] [--save base.json] [--baseline base.json] [--update-snapshots]
                                  run steps like [["tap","Play"],{"do":["wait","Ready"],"settle":1}]; frames, CPU, PSS per step.
                                  --repeat runs them N times (start with a launch step); --save keeps the samples;
-                                 --baseline compares p90, janky, CPU and PSS per step and exits 1 on a regression
+                                 --baseline compares p90, janky, CPU and PSS per step and exits 1 on a regression.
+                                 {"do":["snap","home"],"mask":["@3","0,0,1080,200"],"threshold":0.001} compares the screen
+                                 with snapshots/home.png next to the steps file; --update-snapshots writes it
   open <url>                     open a deep link
   reload [--package pkg] [--port N]  reload a React Native debug app's JS through Metro (default port 8081),
                                  else through its dev menu; waits for the JS to restart
@@ -554,7 +557,7 @@ function perf(pkg) {
   return `CPU by thread (pid ${p}):\n${threads}\n\nMemory:\n${mem}\n\nFrames:\n${frames || 'no frames rendered'}`
 }
 
-const STEP_COMMANDS = new Set(['look', 'tap', 'longpress', 'slide', 'drag', 'pinch', 'type', 'swipe', 'scroll', 'key', 'wait', 'gone', 'shot', 'launch', 'stop', 'open'])
+const STEP_COMMANDS = new Set(['look', 'tap', 'longpress', 'slide', 'drag', 'pinch', 'type', 'swipe', 'scroll', 'key', 'wait', 'gone', 'shot', 'snap', 'launch', 'stop', 'open'])
 function parseSteps(text) {
   let list
   try { list = JSON.parse(text) } catch { throw new Error('steps must be a JSON array') }
@@ -564,7 +567,17 @@ function parseSteps(text) {
     if (!step || !Array.isArray(step.do) || !step.do.every((a) => typeof a === 'string') || !STEP_COMMANDS.has(step.do[0])) {
       throw new Error(`step ${i + 1}: expected ["command", ...args] or {"do": [...], "settle": seconds}`)
     }
-    return { args: step.do, settle: number(step.settle ?? 0, `step ${i + 1} settle`, 0, false) }
+    const settle = number(step.settle ?? 0, `step ${i + 1} settle`, 0, false)
+    if (step.do[0] !== 'snap') {
+      if (step.mask !== undefined || step.threshold !== undefined) throw new Error(`step ${i + 1}: mask and threshold apply to snap only`)
+      return { args: step.do, settle }
+    }
+    // The name becomes a file name.
+    if (step.do.length !== 2 || !/^[\w-][\w.-]*$/.test(step.do[1])) throw new Error(`step ${i + 1}: expected ["snap", "name"] with letters, digits, _ . -`)
+    if (step.mask !== undefined && (!Array.isArray(step.mask) || !step.mask.every((m) => typeof m === 'string' && m))) throw new Error(`step ${i + 1}: mask must be a list of refs, queries or left,top,right,bottom`)
+    const threshold = number(step.threshold ?? SNAP_THRESHOLD, `step ${i + 1} threshold`, 0, false)
+    if (threshold > 1) throw new Error(`step ${i + 1}: threshold must be <= 1`)
+    return { args: step.do, settle, mask: step.mask ?? [], threshold }
   })
 }
 
@@ -627,6 +640,7 @@ async function stopTrace(pid, file) {
 const label = (args) => args.map((a) => /^[\w.,:/-]+$/.test(a) ? a : JSON.stringify(a)).join(' ')
 function formatStep(s) {
   const f = s.frames, lines = [`${s.step} ${label(s.args)}  ${(s.ms / 1000).toFixed(2)} s${s.error ? `  FAILED: ${s.error}` : ''}`]
+  if (s.args[0] === 'snap' && s.output) lines.push(`  ${s.output}`)
   lines.push(f.total === null ? '  frames: none reported' : !f.total ? '  frames 0'
     : `  frames ${f.total}, janky ${f.janky}, p50 ${f.p50} ms, p90 ${f.p90} ms, p99 ${f.p99} ms`)
   if (s.cpuMs !== null) {
@@ -720,9 +734,149 @@ function formatComparison(c) {
     : `  ${m.name} ${+m.before.toFixed(1)} -> ${+m.after.toFixed(1)} ${m.unit} (${signed(m.change)}, 95% CI ${signed(m.ci[0])}..${signed(m.ci[1])}, delta ${m.delta.toFixed(2)}, p ${m.p.toPrecision(2)})${m.verdict === 'no change' ? '' : `  ${m.verdict.toUpperCase()}`}`)].join('\n')
 }
 
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+const CRC_TABLE = Array.from({ length: 256 }, (_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ (n >>> 1) : n >>> 1; return n >>> 0 })
+const crc32 = (buf) => { let c = ~0; for (const b of buf) c = CRC_TABLE[(c ^ b) & 255] ^ (c >>> 8); return ~c >>> 0 }
+// 8-bit, or 1-, 2- and 4-bit grey and palette, as image optimizers write; not interlaced. Returns RGB with alpha 255.
+function readPng(buf) {
+  if (!buf.subarray(0, 8).equals(PNG_SIGNATURE)) throw new Error('not a PNG')
+  let width, height, depth, type, interlace, palette
+  const idat = []
+  for (let at = 8; at + 8 <= buf.length;) {
+    const len = buf.readUInt32BE(at), kind = buf.toString('latin1', at + 4, at + 8), data = buf.subarray(at + 8, at + 8 + len)
+    if (kind === 'IHDR') [width, height, depth, type, interlace] = [data.readUInt32BE(0), data.readUInt32BE(4), data[8], data[9], data[12]]
+    else if (kind === 'PLTE') palette = data
+    else if (kind === 'IDAT') idat.push(data)
+    else if (kind === 'IEND') break
+    at += 12 + len
+  }
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[type]
+  if (!channels || interlace || !(depth === 8 || (channels === 1 && [1, 2, 4].includes(depth))) || (type === 3 && !palette)) {
+    throw new Error(`unsupported PNG: bit depth ${depth}, color type ${type}${interlace ? ', interlaced' : ''}`)
+  }
+  const raw = inflateSync(Buffer.concat(idat)), stride = Math.ceil(width * channels * depth / 8), bpp = Math.max(1, channels * depth / 8)
+  if (raw.length < (stride + 1) * height) throw new Error('truncated PNG')
+  const data = Buffer.alloc(width * height * 4, 255)
+  let prev = new Uint8Array(stride)
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)], line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1))
+    if (filter > 4) throw new Error(`bad PNG filter ${filter}`)
+    for (let i = 0; i < stride; i++) {
+      const a = i >= bpp ? line[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0
+      if (filter === 1) line[i] += a
+      else if (filter === 2) line[i] += b
+      else if (filter === 3) line[i] += (a + b) >> 1
+      else if (filter === 4) {
+        const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c)
+        line[i] += pa <= pb && pa <= pc ? a : pb <= pc ? b : c
+      }
+    }
+    for (let x = 0; x < width; x++) {
+      const at = (y * width + x) * 4
+      if (channels >= 3) { line.copy(data, at, x * channels, x * channels + 3); continue }
+      const v = depth === 8 ? line[x * channels] : (line[(x * depth) >> 3] >> (8 - depth - (x * depth) % 8)) & ((1 << depth) - 1)
+      if (type === 3) palette.copy(data, at, v * 3, v * 3 + 3)
+      else data.fill(Math.round(v * 255 / ((1 << depth) - 1)), at, at + 3)
+    }
+    prev = line
+  }
+  return { width, height, data }
+}
+function writePng({ width, height, data }) {
+  const raw = Buffer.alloc((width * 4 + 1) * height)
+  for (let y = 0; y < height; y++) data.copy(raw, y * (width * 4 + 1) + 1, y * width * 4, (y + 1) * width * 4)
+  const chunk = (kind, body) => {
+    const head = Buffer.alloc(4), tail = Buffer.alloc(4), typed = Buffer.concat([Buffer.from(kind, 'latin1'), body])
+    head.writeUInt32BE(body.length)
+    tail.writeUInt32BE(crc32(typed))
+    return Buffer.concat([head, typed, tail])
+  }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  return Buffer.concat([PNG_SIGNATURE, chunk('IHDR', ihdr), chunk('IDAT', deflateSync(raw)), chunk('IEND', Buffer.alloc(0))])
+}
+// A pixel changed when a channel moved more than SNAP_TOLERANCE; antialiasing and dithering stay under it.
+const SNAP_TOLERANCE = 32, SNAP_THRESHOLD = 0.001
+// The diff image: the baseline faded to grey, changed pixels red, masked ones blue.
+function diffImages(base, now, masks) {
+  const { width, height } = base, masked = new Uint8Array(width * height), image = Buffer.alloc(width * height * 4)
+  for (const [l, t, r, b] of masks) {
+    for (let y = Math.max(0, t); y < Math.min(height, b); y++) masked.fill(1, y * width + Math.max(0, l), y * width + Math.max(0, Math.min(width, r)))
+  }
+  let changed = 0, compared = 0
+  for (let p = 0, i = 0; p < masked.length; p++, i += 4) {
+    const grey = 160 + ((base.data[i] * 77 + base.data[i + 1] * 150 + base.data[i + 2] * 29) >> 10)
+    let rgb = [grey, grey, grey]
+    if (masked[p]) rgb = [grey >> 1, grey >> 1, 255]
+    else {
+      compared++
+      if (Math.max(Math.abs(base.data[i] - now.data[i]), Math.abs(base.data[i + 1] - now.data[i + 1]), Math.abs(base.data[i + 2] - now.data[i + 2])) > SNAP_TOLERANCE) {
+        changed++
+        rgb = [255, 0, 0]
+      }
+    }
+    image[i] = rgb[0]; image[i + 1] = rgb[1]; image[i + 2] = rgb[2]; image[i + 3] = 255
+  }
+  return { changed, compared, ratio: compared ? changed / compared : 0, image: { width, height, data: image } }
+}
+// The keyboard and the system bars are not the app's pixels; a system dialog or the shade over the app is a change.
+function systemBars(data, width, height) {
+  const bounds = (nodes) => [Math.min(...nodes.map((n) => n.left)), Math.min(...nodes.map((n) => n.top)), Math.max(...nodes.map((n) => n.right)), Math.max(...nodes.map((n) => n.bottom))]
+  const bar = ([l, t, r, b]) => (l <= 0 && r >= width && (t <= 0 || b >= height) && b - t < 0.15 * height)
+    || (t <= 0 && b >= height && (l <= 0 || r >= width) && r - l < 0.15 * width)
+  return data.windows.filter((w) => w.nodes.length && w.type !== 1 && w.type !== -1)
+    .map((w) => [w.type, bounds(w.nodes)]).filter(([type, rect]) => type === 2 || bar(rect)).map(([, rect]) => rect)
+}
+async function snapMasks(list, width, height) {
+  const rects = systemBars(await dump(true, true), width, height)
+  for (const mask of list) {
+    const r = mask.match(/^(-?\d+),(-?\d+),(-?\d+),(-?\d+)$/)
+    if (r) { rects.push(r.slice(1).map(Number)); continue }
+    const n = await point(mask, undefined, false).catch((e) => { throw new Error(`mask ${mask}: ${e.message}`) })
+    if (!n.line) throw new Error(`mask ${mask} must be an element or left,top,right,bottom`)
+    rects.push([n.left, n.top, n.right, n.bottom])
+  }
+  return rects
+}
+const percent = (x) => `${+(x * 100).toFixed(3)}%`
+async function snap({ args: [, name], mask = [], threshold = SNAP_THRESHOLD }, dir, update) {
+  const file = join(dir, `${name}.png`), actual = join(dir, `${name}.actual.png`), diff = join(dir, `${name}.diff.png`)
+  const png = adb(['exec-out', 'screencap', '-p'], { binary: true })
+  const clean = () => { rmSync(actual, { force: true }); rmSync(diff, { force: true }) }
+  if (update) {
+    readPng(png)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(file, png)
+    clean()
+    return `snap ${name}: wrote ${file}`
+  }
+  let base
+  try { base = readPng(readFileSync(file)) } catch (e) {
+    throw new Error(e.code === 'ENOENT' ? `snap ${name}: no baseline ${file}; run with --update-snapshots` : `snap ${name}: cannot read ${file}: ${e.message}`)
+  }
+  const now = readPng(png)
+  if (now.width !== base.width || now.height !== base.height) {
+    writeFileSync(actual, png)
+    throw new Error(`snap ${name}: the screen is ${now.width}x${now.height}, the baseline ${base.width}x${base.height}; see ${actual}`)
+  }
+  const d = diffImages(base, now, await snapMasks(mask, now.width, now.height))
+  // A screen that is mostly masked would pass whatever it shows.
+  if (d.compared < now.width * now.height / 2) throw new Error(`snap ${name}: masks cover ${percent(1 - d.compared / (now.width * now.height))} of the screen; mask less`)
+  if (d.ratio > threshold) {
+    writeFileSync(actual, png)
+    writeFileSync(diff, writePng(d.image))
+    throw new Error(`snap ${name}: ${percent(d.ratio)} of pixels changed, above ${percent(threshold)}; see ${diff}`)
+  }
+  clean()
+  return `snap ${name}: ${percent(d.ratio)} of pixels changed (limit ${percent(threshold)})`
+}
+
 // Settle reads would add accessibility work to the app's measured CPU and frames.
 let measuring = false
-async function runSteps(steps, pkg, trace, json, { repeat = 1, save, baseline } = {}) {
+async function runSteps(steps, pkg, trace, json, { repeat = 1, save, baseline, snapshots = 'snapshots', update = false } = {}) {
   if (trace && repeat > 1) throw new Error('--trace records one round; drop --repeat or --trace')
   const base = baseline && readBaseline(baseline, steps, pkg, repeat)
   const tracer = trace && startTrace(pkg)
@@ -740,7 +894,7 @@ async function runSteps(steps, pkg, trace, json, { repeat = 1, save, baseline } 
         const start = Date.now(), output = [], print = console.log
         let error
         console.log = (...a) => output.push(a.join(' '))
-        try { await main(step.args) } catch (e) { error = e } finally { console.log = print }
+        try { await (step.args[0] === 'snap' ? snap(step, snapshots, update).then((line) => console.log(line)) : main(step.args)) } catch (e) { error = e } finally { console.log = print }
         await sleep(step.settle * 1000)
         const ms = Date.now() - start
         const after = sample(pkg)
@@ -1053,7 +1207,7 @@ async function main([cmd, ...raw]) {
   if (['audio', 'media'].includes(cmd)) allowed['--json'] = false
   if (cmd === 'log') allowed['--lines'] = true
   if (cmd === 'perf') allowed['--reset'] = false
-  if (cmd === 'run') Object.assign(allowed, { '--package': true, '--trace': true, '--json': false, '--repeat': true, '--save': true, '--baseline': true })
+  if (cmd === 'run') Object.assign(allowed, { '--package': true, '--trace': true, '--json': false, '--repeat': true, '--save': true, '--baseline': true, '--update-snapshots': false })
   if (ACTIONS.has(cmd)) Object.assign(allowed, { '--quiet': false, '--json': false })
   if (cmd === 'type') Object.assign(allowed, { '--append': false, '--keys': false })
   if (cmd === 'reload') Object.assign(allowed, { '--package': true, '--port': true })
@@ -1167,10 +1321,12 @@ async function main([cmd, ...raw]) {
       return console.log(formatMedia(pkg, sessions))
     }
     case 'run': {
-      arity(args, 1, 1, 'run <steps.json|-> [--package pkg] [--trace file] [--json] [--repeat N] [--save file] [--baseline file]')
+      arity(args, 1, 1, 'run <steps.json|-> [--package pkg] [--trace file] [--json] [--repeat N] [--save file] [--baseline file] [--update-snapshots]')
       const steps = parseSteps(readFileSync(args[0] === '-' ? 0 : args[0], 'utf8'))
       const repeat = number(flags['--repeat'] ?? 1, '--repeat', 1)
-      return runSteps(steps, pkgArg(flags['--package']), flags['--trace'], !!flags['--json'], { repeat, save: flags['--save'], baseline: flags['--baseline'] })
+      const snapshots = args[0] === '-' ? 'snapshots' : join(dirname(args[0]), 'snapshots')
+      return runSteps(steps, pkgArg(flags['--package']), flags['--trace'], !!flags['--json'],
+        { repeat, save: flags['--save'], baseline: flags['--baseline'], snapshots, update: !!flags['--update-snapshots'] })
     }
     case 'open':
       arity(args, 1, 1, 'open <url>')
@@ -1209,7 +1365,7 @@ async function main([cmd, ...raw]) {
   }
 }
 
-export { main, adb, quote, formatNode, parseAudio, tallyUnderruns, parseMedia, parseSteps, runSteps, pkgArg, compare }
+export { main, adb, quote, formatNode, parseAudio, tallyUnderruns, parseMedia, parseSteps, runSteps, pkgArg, compare, readPng, writePng }
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
   main(process.argv.slice(2)).catch((e) => {
     console.error(String(e.message).trim())

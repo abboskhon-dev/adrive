@@ -129,7 +129,7 @@ For each step it reports frames (total, janky, p50/p90/p99 from gfxinfo), CPU ti
   pss 56.5 MB (-2.1)
 ```
 
-Steps can be `look`, `tap`, `longpress`, `slide`, `drag`, `pinch`, `type`, `swipe`, `scroll`, `key`, `wait`, `gone`, `shot`, `launch`, `stop` and `open`. Only the step list and command names are checked before the run starts; a step with bad arguments fails when it is reached, after the steps before it have run. The run stops at the first failing step and still reports it and the steps before it. `--json` prints the same data with each step's command output. `--trace file` records a Perfetto trace of the whole run (scheduling, frequency, graphics, views, input, binder and the app's own trace sections) to open in [ui.perfetto.dev](https://ui.perfetto.dev).
+Steps can be `look`, `tap`, `longpress`, `slide`, `drag`, `pinch`, `type`, `swipe`, `scroll`, `key`, `wait`, `gone`, `shot`, `snap`, `launch`, `stop` and `open`. Only the step list and command names are checked before the run starts; a step with bad arguments fails when it is reached, after the steps before it have run. The run stops at the first failing step and still reports it and the steps before it. `--json` prints the same data with each step's command output. `--trace file` records a Perfetto trace of the whole run (scheduling, frequency, graphics, views, input, binder and the app's own trace sections) to open in [ui.perfetto.dev](https://ui.perfetto.dev).
 
 Each step's frame counts include the half second or so adrive spends reading memory between steps, while CPU covers only the step itself. CPU is only reported for the app's main process, and a thread that exits during a step loses its time. If the app restarts during a step, CPU is not reported for it.
 
@@ -144,6 +144,16 @@ adrive run steps.json --package com.example.app --repeat 10 --baseline base.json
 ```
 
 Each metric gets the change in median with a 95% bootstrap interval, Cliff's delta and a one-sided Mann–Whitney p. A change counts as a regression only when it is significant after correcting for the number of steps and metrics, its interval excludes zero, and it is at least 2 ms of p90, 1 janky frame, 20 ms of CPU or 2 MB of PSS. On a regression `run` exits 1, so it can gate CI. The baseline must be for the same package, steps and settle times, and `run` refuses a `--repeat` too small to detect a change across that many steps; `--trace` works with one round only.
+
+### Comparing screenshots
+
+A `snap` step compares the screen with a stored baseline, to catch layout and rendering changes that text checks miss:
+
+```json
+[["launch", "com.example.app"], ["wait", "Ready"], {"do": ["snap", "home"], "mask": ["@3", "Elapsed", "0,200,1080,260"]}]
+```
+
+`--update-snapshots` writes the baselines to `snapshots/<name>.png` next to the steps file (in the current folder for `-`). Without it, `snap` fails when more than `threshold` of the pixels changed (default 0.001, so 0.1%), counting a pixel as changed when a color channel moved by more than 32 of 255. On a failure it writes `<name>.actual.png` and `<name>.diff.png`, which shows changed pixels in red and masked ones in blue. A mask is a ref from the last `look`, an element query as for `tap`, or `left,top,right,bottom` in pixels; use one for anything that animates. The status bar, navigation bar and keyboard are always masked. The baseline only fits the same device and screen size.
 
 ## Windows and output
 

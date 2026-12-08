@@ -28,5 +28,6 @@ A ref follows its element if it moved (the line says `moved from`), and fails wi
 - `adrive perf --reset`, do the action, then `adrive perf` for CPU by thread, memory and jank.
 - `adrive media` for the playback state and position in ms; `adrive audio` for which track is heard and its underruns; `adrive audio 30` counts dropouts over 30 s.
 - `adrive run steps.json` measures a scripted flow step by step; `--repeat 10 --save base.json`, then `--baseline base.json`, flags a slower step.
+- A `{"do": ["snap", "home"], "mask": ["@3"]}` step in `run` compares the screen with `snapshots/home.png`; `--update-snapshots` writes it.
 
 `adrive help` lists every command and flag. Don't run `adrive clear <package>` unless asked: it wipes the app's data.

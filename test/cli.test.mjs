@@ -7,7 +7,8 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:net'
 import { createServer as createHttpServer } from 'node:http'
 import { createHash } from 'node:crypto'
-import { quote, compare, tallyUnderruns } from '../adrive.mjs'
+import { deflateSync } from 'node:zlib'
+import { quote, compare, tallyUnderruns, readPng, writePng, parseSteps } from '../adrive.mjs'
 
 const dir = mkdtempSync(join(tmpdir(), 'adrive-test-'))
 after(() => rmSync(dir, { recursive: true, force: true }))
@@ -47,6 +48,7 @@ else if (cmd.startsWith('kill -0') && process.env.ALIVE_ONCE) {
 else if (cmd.startsWith('kill -0')) process.stdout.write(process.env.ALIVE || '');
 else if (cmd.startsWith('perfetto ')) process.stdout.write('777\\n');
 else if (args[0] === 'pull') fs.writeFileSync(args[2], process.env.PULL ?? 'trace');
+else if (args[0] === 'exec-out') process.stdout.write(fs.readFileSync(process.env.SCREENCAP));
 else if (args[0] === 'forward' && args[1] === '--list') process.stdout.write(process.env.FORWARD || '');
 else if (cmd.includes('md5sum')) process.stdout.write('f16d05ec6b29228d2c61adb1e9263f78  file');
 else if (cmd === "'dumpsys' 'window'") process.stdout.write(process.env.FOCUS);
@@ -704,6 +706,105 @@ test('run --repeat saves samples and --baseline flags a slower step', () => {
   writeFileSync(stepsFile, JSON.stringify([['tap', 'Missing']]))
   const failed = run(['run', stepsFile, '--package', 'com.example', '--repeat', '3', '--save', join(dir, 'lost.json')], { SAMPLE: sampleOut([1, 1], 1000, 5) })
   assert.match(failed.stderr, /lost.json was not written/)
+})
+// Encodes with every filter type in turn, as libpng's adaptive filtering may; readPng skips CRCs, so these are left zero.
+function filteredPng(width, height, type, pixel, depth = 8, palette) {
+  const channels = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[type], bpp = Math.max(1, channels * depth / 8), stride = Math.ceil(width * channels * depth / 8)
+  const rows = [], prev = Buffer.alloc(stride)
+  for (let y = 0; y < height; y++) {
+    const line = Buffer.alloc(stride)
+    for (let x = 0; x < width; x++) for (let k = 0; k < channels; k++) {
+      const bit = (x * channels + k) * depth
+      line[bit >> 3] |= (pixel(x, y)[k] & ((1 << depth) - 1)) << (8 - depth - bit % 8)
+    }
+    const filter = y % 5, out = Buffer.alloc(stride + 1)
+    out[0] = filter
+    for (let i = 0; i < stride; i++) {
+      const a = i >= bpp ? line[i - bpp] : 0, b = prev[i], c = i >= bpp ? prev[i - bpp] : 0
+      const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c)
+      out[i + 1] = line[i] - [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][filter]
+    }
+    line.copy(prev)
+    rows.push(out)
+  }
+  const chunk = (kind, body) => { const len = Buffer.alloc(4); len.writeUInt32BE(body.length); return Buffer.concat([len, Buffer.from(kind), body, Buffer.alloc(4)]) }
+  const ihdr = Buffer.alloc(13)
+  ihdr.writeUInt32BE(width, 0)
+  ihdr.writeUInt32BE(height, 4)
+  ihdr[8] = depth
+  ihdr[9] = type
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), ...(palette ? [chunk('PLTE', Buffer.from(palette))] : []),
+    chunk('IDAT', deflateSync(Buffer.concat(rows))), chunk('IEND', Buffer.alloc(0))])
+}
+test('png decoding undoes every filter, for every color type an optimizer may write', () => {
+  const pixel = (x, y) => [x * 37 + y * 11, x * 5 ^ y * 3, 255 - x * y, x * 9 + y]
+  const palette = [0, 0, 0, 255, 0, 0, 0, 255, 0, 10, 20, 30]
+  const cases = [[2, 8, (p) => p.slice(0, 3)], [6, 8, (p) => p.slice(0, 3)], [0, 8, (p) => [p[0], p[0], p[0]]], [4, 8, (p) => [p[0], p[0], p[0]]],
+    [0, 1, (p) => Array(3).fill((p[0] & 1) * 255)], [0, 4, (p) => Array(3).fill((p[0] & 15) * 17)], [3, 2, (p) => palette.slice((p[0] & 3) * 3, (p[0] & 3) * 3 + 3)]]
+  for (const [type, depth, want] of cases) {
+    const img = readPng(filteredPng(7, 10, type, pixel, depth, type === 3 && palette))
+    for (let y = 0; y < 10; y++) for (let x = 0; x < 7; x++) {
+      assert.deepEqual([...img.data.subarray((y * 7 + x) * 4, (y * 7 + x) * 4 + 4)], [...want(pixel(x, y).map((v) => v & 255)), 255], `type ${type} depth ${depth} at ${x},${y}`)
+    }
+    assert.ok(readPng(writePng(img)).data.equals(img.data))
+  }
+  assert.throws(() => readPng(Buffer.from('nope')), /not a PNG/)
+  assert.throws(() => readPng(filteredPng(2, 2, 2, pixel, 16)), /unsupported PNG: bit depth 16/)
+})
+test('snap writes a baseline, ignores masked and system pixels, and writes a diff image on a change', () => {
+  const flow = join(dir, 'flow'), shots = join(flow, 'snapshots'), steps = join(flow, 'steps.json'), screen = join(dir, 'screen.png')
+  rmSync(flow, { recursive: true, force: true })
+  mkdirSync(flow)
+  const W = 40, H = 50
+  const paint = (rects) => {
+    const data = Buffer.alloc(W * H * 4, 255)
+    for (const [l, t, r, b, v] of rects) for (let y = t; y < b; y++) for (let x = l; x < r; x++) data.fill(v, (y * W + x) * 4, (y * W + x) * 4 + 3)
+    writeFileSync(screen, writePng({ width: W, height: H, data }))
+  }
+  const DUMP = JSON.stringify({ version: 1, windows: [
+    { id: 2, type: 3, layer: 1, package: 'com.android.systemui', nodes: [node({ text: '12:00', left: 0, top: 0, right: 40, bottom: 4 })] },
+    window([node({ class: 'android.widget.TextView', text: 'Timer', clickable: false, left: 0, top: 10, right: 20, bottom: 14 })])] })
+  const snapRun = (extra = [], env = {}) => run(['run', steps, '--package', 'com.example', ...extra], { SCREENCAP: screen, DUMP, ...env })
+  writeFileSync(steps, JSON.stringify([{ do: ['snap', 'home'], mask: ['Timer', '30,30,40,40'] }]))
+  paint([])
+  const missing = snapRun()
+  assert.equal(missing.status, 1)
+  assert.match(missing.stderr, /no baseline .*home\.png; run with --update-snapshots/)
+  assert.match(ok(snapRun(['--update-snapshots'])).stdout, /snap home: wrote .*home\.png/)
+  assert.ok(readFileSync(join(shots, 'home.png')).equals(readFileSync(screen)))
+
+  paint([[0, 0, 40, 4, 0], [0, 10, 20, 14, 0], [30, 30, 40, 40, 0]])
+  assert.match(ok(snapRun()).stdout, /snap home: 0% of pixels changed \(limit 0\.1%\)/)
+  paint([[5, 20, 7, 22, 0]])
+  const moved = snapRun()
+  assert.equal(moved.status, 1)
+  assert.match(moved.stderr, /snap home: 0\.241% of pixels changed, above 0\.1%; see .*home\.diff\.png/)
+  const diff = readPng(readFileSync(join(shots, 'home.diff.png')))
+  const at = (x, y) => [...diff.data.subarray((y * W + x) * 4, (y * W + x) * 4 + 3)]
+  assert.deepEqual(at(5, 20), [255, 0, 0])
+  assert.equal(at(1, 1)[2], 255)
+  assert.ok(readFileSync(join(shots, 'home.actual.png')).equals(readFileSync(screen)))
+
+  writeFileSync(steps, JSON.stringify([{ do: ['snap', 'home'], threshold: 0.01 }]))
+  ok(snapRun())
+  assert.throws(() => readFileSync(join(shots, 'home.diff.png')), /ENOENT/)
+  const dialog = JSON.stringify({ version: 1, windows: [{ id: 3, type: 3, layer: 2, package: 'android', nodes: [node({ text: 'App isn\'t responding', left: 5, top: 15, right: 35, bottom: 35 })] }, window([])] })
+  paint([[5, 15, 35, 35, 0]])
+  assert.match(snapRun([], { DUMP: dialog }).stderr, /snap home: 30% of pixels changed/)
+  writeFileSync(steps, JSON.stringify([{ do: ['snap', 'home'], mask: ['0,0,40,30'] }]))
+  assert.match(snapRun().stderr, /snap home: masks cover 60% of the screen; mask less/)
+  writeFileSync(screen, writePng({ width: W, height: H + 1, data: Buffer.alloc(W * (H + 1) * 4) }))
+  assert.match(snapRun().stderr, /the screen is 40x51, the baseline 40x50/)
+})
+test('snap steps are checked before the run, and are CLI-only over MCP', () => {
+  for (const [step, error] of [[{ do: ['tap', 'x'], mask: ['y'] }, /mask and threshold apply to snap only/],
+    [['snap', '../home'], /expected \["snap", "name"\]/], [['snap'], /expected \["snap", "name"\]/],
+    [{ do: ['snap', 'a'], mask: 'Timer' }, /mask must be a list/], [{ do: ['snap', 'a'], threshold: 2 }, /threshold must be <= 1/]]) {
+    assert.throws(() => parseSteps(JSON.stringify([step])), error)
+  }
+  const result = ok(spawnSync(process.execPath, [join(dir, 'adrive.mjs'), 'mcp'], { encoding: 'utf8', timeout: 5000, env: environment(),
+    input: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'run', arguments: { steps: [['snap', 'home']] } } }) }))
+  assert.match(JSON.parse(result.stdout).result.content[0].text, /snap is CLI-only/)
 })
 test('baseline comparison flags an 8 ms shift and rarely flags noise', () => {
   let seed = 1
