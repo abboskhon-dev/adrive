@@ -39,7 +39,7 @@ const TOOLS = {
     readOnly: true,
   },
   look: {
-    description: 'List actionable elements with numbered refs, like [3] Button "Play". Pass "@3" as the target of tap, longpress or slide. Refs expire when the element moves; look again.',
+    description: 'List actionable elements with numbered refs, like [3] Button "Play". Pass "@3" as the target of tap, longpress, slide, drag or pinch. Refs expire when the element moves; look again.',
     props: { windows, wait },
     argv: (a) => ['look', ...flag(a.windows, '--windows'), ...opt(a.wait || undefined, '--wait')],
     readOnly: true,
@@ -58,6 +58,18 @@ const TOOLS = {
     description: 'Drag a slider to a fraction of its width.',
     props: { query: str('Element query, or "@3" for a ref from look'), fraction: num('0 to 1'), nth, windows }, required: ['query', 'fraction'],
     argv: (a) => ['slide', ...element(a), '--', a.query, String(a.fraction)],
+  },
+  drag: {
+    description: 'Press, hold, then move one finger to another element or point: reorders lists and drags items onto drop targets.',
+    props: { from: target, to: target, hold: { ...num('Hold before moving, in ms (default 600; 0 for a plain drag)'), maximum: 60000 }, ms: { ...num('Move duration in ms (default 500)'), maximum: 60000 }, windows },
+    required: ['from', 'to'],
+    argv: (a) => ['drag', ...flag(a.windows, '--windows'), ...opt(a.hold, '--hold'), ...opt(a.ms, '--ms'), '--', a.from, a.to],
+  },
+  pinch: {
+    description: 'Pinch with two fingers on an element: out spreads them (zoom in), in brings them together (zoom out).',
+    props: { target, direction: { type: 'string', enum: ['in', 'out'] }, ms: { ...num('Duration in ms (default 500)'), maximum: 60000 }, nth, windows },
+    required: ['target', 'direction'],
+    argv: (a) => ['pinch', ...element(a), ...opt(a.ms, '--ms'), '--', a.target, a.direction],
   },
   type: {
     description: 'Set the focused field\'s text (any Unicode, newlines too) and check that the field shows it.',
@@ -153,7 +165,7 @@ const TOOLS = {
   run: {
     description: 'Run a list of steps and measure each one: frames and jank, CPU by thread, memory. Returns JSON; on failure, the steps measured so far.',
     props: {
-      steps: { type: 'array', description: 'Each step is an adrive command as ["tap", "Play"], or {"do": ["wait", "Ready"], "settle": 1} to keep measuring for that many seconds after it. Commands: look, tap, longpress, slide, type, swipe, scroll, key, wait, gone, launch, stop, open. Waits and settle are capped at 60 seconds.',
+      steps: { type: 'array', description: 'Each step is an adrive command as ["tap", "Play"], or {"do": ["wait", "Ready"], "settle": 1} to keep measuring for that many seconds after it. Commands: look, tap, longpress, slide, drag, pinch, type, swipe, scroll, key, wait, gone, launch, stop, open. Waits and settle are capped at 60 seconds.',
         items: { oneOf: [{ type: 'array', items: { type: 'string' } },
           { type: 'object', properties: { do: { type: 'array', items: { type: 'string' } }, settle: { type: 'number' } }, required: ['do'] }] } },
       package: pkg, trace: bool('Record a Perfetto trace of the whole run; the report gives its path'),
@@ -176,7 +188,9 @@ function runTool(a) {
     if (s.args[0] === 'shot') throw new Error(`step ${i + 1}: shot is CLI-only; use the screenshot tool`)
     const rest = s.args.slice(1).filter((x) => x !== '--windows' && x !== '--')
     const seconds = ['wait', 'gone'].includes(s.args[0]) && rest.length > 1 ? +rest.at(-1) : 0
-    if (s.settle > 60 || seconds > 60) throw new Error(`step ${i + 1}: waits and settle must be <= 60 seconds`)
+    const end = s.args.includes('--') ? s.args.indexOf('--') : s.args.length
+    const ms = Math.max(0, ...['--hold', '--ms'].map((o) => s.args.indexOf(o)).filter((at) => at > 0 && at < end).map((at) => +s.args[at + 1]))
+    if (s.settle > 60 || seconds > 60 || !(ms <= 60000)) throw new Error(`step ${i + 1}: waits, settle and gestures must be <= 60 seconds`)
   }
   const trace = a.trace ? join(mkdtempSync(join(tmpdir(), 'adrive-')), 'run.perfetto-trace') : undefined
   return runSteps(steps, pkgArg(a.package), trace, true)

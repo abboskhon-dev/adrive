@@ -1,5 +1,5 @@
 #!/bin/sh
-# Checks ui/tap/wait/type on each built fixture in bench/, or only the named ones: needs one booted device or emulator.
+# Checks ui/tap/wait/type (and drag/pinch on the plain fixture) on each built fixture in bench/, or only the named ones: needs one booted device or emulator.
 set -eu
 cd "$(dirname "$0")/.."
 A="node adrive.mjs"
@@ -35,6 +35,17 @@ for dir in ${*:-fixture compose flutter react-native}; do
   $A tap Note --quiet 2>/dev/null || $A tap "$($A ui --json | node -e "$EDITABLE")" --quiet
   $A type --quiet -- 'Größe 日本 👍'
   $A ui | grep -q 'Größe 日本 👍' || { echo "$dir: type did not set the Note field"; $A ui; exit 1; }
+  if [ "$dir" = fixture ]; then
+    adb shell am start -n "$pkg/.GesturesActivity" >/dev/null
+    $A wait 'order ABCDE' 20 >/dev/null || { echo "$dir: the gestures screen never appeared"; $A ui; exit 1; }
+    $A drag --quiet 'Item A' 'Item D'
+    $A wait 'order BCDAE' 5 || { echo "$dir: drag did not reorder the list"; $A ui; exit 1; }
+    $A pinch --quiet Zoom out
+    s1=$($A ui | grep -Eo 'scale [0-9.]+' | cut -d' ' -f2)
+    $A pinch --quiet Zoom in
+    s2=$($A ui | grep -Eo 'scale [0-9.]+' | cut -d' ' -f2)
+    awk "BEGIN { exit !($s1 > 1.1 && $s2 < $s1) }" || { echo "$dir: pinch out then in gave scale $s1 then $s2"; exit 1; }
+  fi
   adb shell am force-stop "$pkg"
   ran=$((ran + 1))
 done

@@ -14,7 +14,7 @@ const remoteDex = '/data/local/tmp/adrive.dex'
 const helperRun = `ANDROID_DATA=/data/local/tmp CLASSPATH=${remoteDex} app_process /system/bin Dump`
 const helperSocket = 'localabstract:adrive'
 // Matches PROTOCOL in helper/Dump.java.
-const PROTOCOL = 3
+const PROTOCOL = 4
 
 const USAGE = `adrive: drive any Android app (release builds too) over adb. Device: ANDROID_SERIAL.
 
@@ -23,6 +23,9 @@ const USAGE = `adrive: drive any Android app (release builds too) over adb. Devi
   tap <query|x,y|@ref> [--nth N]  tap the element matching text/desc/id (exact first, then substring)
   longpress <query|x,y|@ref>
   slide <query|@ref> <0..1>      drag a slider to a fraction of its width
+  drag <from> <to> [--hold ms] [--ms ms]  press, hold (default 600 ms, for drag and drop), then move (default 500 ms);
+                             from and to are each a query, x,y or @ref
+  pinch <query|x,y|@ref> in|out [--ms ms]  two fingers on the element: out spreads them (zoom in), in closes them
   type <text>                set the focused field's text (any Unicode, newlines too) and check it;
                              --append adds, --keys types ASCII key events (options before --)
   swipe <x1> <y1> <x2> <y2> [ms]
@@ -36,10 +39,10 @@ const USAGE = `adrive: drive any Android app (release builds too) over adb. Devi
   current                    foreground package/activity
 
   --package defaults to the foreground app.
-  Element commands accept --windows; tap/longpress/slide accept --nth N.
+  Element commands accept --windows; tap/longpress/slide/pinch accept --nth N.
   ui and look --wait <query> first wait up to 10 s for an element only the new screen has (matching
   falls back to substring, so 'Ready' also matches 'Not ready'); on a timeout they still list the screen.
-  tap, longpress, slide, type, swipe, scroll and key wait up to 2 s for the screen to settle and print what
+  tap, longpress, slide, drag, pinch, type, swipe, scroll and key wait up to 2 s for the screen to settle and print what
   changed (left, appeared:, gone:, changed:); --quiet skips that, --json prints it as data. type takes them before --.
   Use -- before literal arguments that begin with --.
   log [regex] [--package pkg] [--lines N]  recent logcat lines from the app's process (default 200)
@@ -198,7 +201,7 @@ let lastRead = null
 function busyError() {
   return new Error(automationBusy() + (acting === 'type' ? '; type --keys still works for printable ASCII' : ''))
 }
-function helperOnce(flags, retry = !flags.includes('--set-text')) {
+function helperOnce(flags, retry = !/--set-text|--gesture/.test(flags)) {
   ensureHelper()
   let out
   try { out = sh(`${helperRun}${flags}`) } catch (e) {
@@ -357,7 +360,7 @@ async function waitFor(query, seconds, present, windows, all = false) {
 }
 
 const SETTLE_MS = 2000, QUIET_MS = 300, RENDER_MS = 1000
-const ACTIONS = new Set(['tap', 'longpress', 'slide', 'type', 'swipe', 'scroll', 'key', 'reload'])
+const ACTIONS = new Set(['tap', 'longpress', 'slide', 'drag', 'pinch', 'type', 'swipe', 'scroll', 'key', 'reload'])
 const box = (n) => [n.class, n.id, n.left, n.top, n.right, n.bottom].join('|')
 const nodeKey = (n) => `${box(n)}|${n.text}|${n.desc}|${!!n.checked}|${!!n.selected}`
 const nodesOf = (data) => data.windows.flatMap((w) => w.nodes)
@@ -446,6 +449,13 @@ async function setText(text, append) {
   return reply
 }
 const swipe = (x1, y1, x2, y2, ms) => inject({ cmd: 'swipe', x1, y1, x2, y2, ms }, 'swipe', x1, y1, x2, y2, ms)
+// `input` has no multi-touch, so without the daemon a one-shot helper plays the gesture.
+async function gesture(pointers) {
+  const ms = Math.max(...pointers.map((p) => p.at(-1)[0]))
+  const reply = await daemonAsk({ cmd: 'gesture', pointers, ms }) ?? helperOnce(` --gesture ${Buffer.from(JSON.stringify(pointers)).toString('base64')}`)
+  if (reply.error) throw new Error(`adrive helper failed: ${reply.error}`)
+  if (!reply.ok) throw new Error('Android refused the gesture before it started')
+}
 
 function foreground() {
   const focus = shell('dumpsys', 'window').match(/mCurrentFocus=Window\{[^\n}]*\s([A-Za-z_][\w.]*)\/([^\s}]+)}/)
@@ -544,7 +554,7 @@ function perf(pkg) {
   return `CPU by thread (pid ${p}):\n${threads}\n\nMemory:\n${mem}\n\nFrames:\n${frames || 'no frames rendered'}`
 }
 
-const STEP_COMMANDS = new Set(['look', 'tap', 'longpress', 'slide', 'type', 'swipe', 'scroll', 'key', 'wait', 'gone', 'shot', 'launch', 'stop', 'open'])
+const STEP_COMMANDS = new Set(['look', 'tap', 'longpress', 'slide', 'drag', 'pinch', 'type', 'swipe', 'scroll', 'key', 'wait', 'gone', 'shot', 'launch', 'stop', 'open'])
 function parseSteps(text) {
   let list
   try { list = JSON.parse(text) } catch { throw new Error('steps must be a JSON array') }
@@ -951,6 +961,31 @@ async function act(cmd, args, flags, windows, ready = async () => {}) {
       await swipe(from, node.y, to, node.y, 700)
       return `slid to ${fraction} ${node.line}`
     }
+    case 'drag': {
+      arity(args, 2, 2, 'drag <from> <to> [--hold ms] [--ms ms]')
+      const hold = number(flags['--hold'] ?? 600, '--hold'), ms = number(flags['--ms'] ?? 500, '--ms', 1)
+      const from = await point(args[0], undefined, windows), to = await point(args[1], undefined, windows)
+      await ready()
+      await gesture([[[0, from.x, from.y], [hold, from.x, from.y], [hold + ms, to.x, to.y]]])
+      return `dragged ${from.line ?? `${from.x},${from.y}`} to ${to.line ?? `${to.x},${to.y}`}`
+    }
+    case 'pinch': {
+      arity(args, 2, Infinity, 'pinch <query|x,y|@ref> in|out [--ms ms]')
+      const way = args.pop()
+      if (way !== 'in' && way !== 'out') throw new Error('usage: adrive pinch <query|x,y|@ref> in|out [--ms ms]')
+      const ms = number(flags['--ms'] ?? 500, '--ms', 1)
+      const p = await point(args.join(' '), nth, windows)
+      // Android ignores spans under about 27 mm, so the fingers use the longer side; near the screen edges the system bars take touches.
+      const screen = screenSize()
+      const [w, h] = p.line ? [p.right - p.left, p.bottom - p.top] : [screen.w, screen.h], tall = h > w
+      const edge = (tall ? Math.min(p.y, screen.h - p.y) : Math.min(p.x, screen.w - p.x)) - 0.08 * Math.max(screen.w, screen.h)
+      const far = Math.max(0, Math.min(0.45 * Math.max(w, h), edge)), [a, b] = [Math.round(far * 0.44), Math.round(far)]
+      const [from, to] = way === 'out' ? [a, b] : [b, a]
+      const at = (d) => tall ? [p.x, p.y + d] : [p.x + d, p.y]
+      await ready()
+      await gesture([[[0, ...at(-from)], [ms, ...at(-to)]], [[0, ...at(from)], [ms, ...at(to)]]])
+      return `pinched ${way} ${p.line ?? `${p.x},${p.y}`}`
+    }
     case 'type': {
       arity(args, 1, Infinity, 'type [--append|--keys] <text>')
       const text = args.join(' ')
@@ -1007,9 +1042,11 @@ async function act(cmd, args, flags, windows, ready = async () => {}) {
 }
 
 async function main([cmd, ...raw]) {
-  const element = ['tap', 'longpress', 'slide', 'wait', 'gone'].includes(cmd)
+  const element = ['tap', 'longpress', 'slide', 'drag', 'pinch', 'wait', 'gone'].includes(cmd)
   const allowed = element ? { '--windows': false } : {}
-  if (['tap', 'longpress', 'slide'].includes(cmd)) allowed['--nth'] = true
+  if (['tap', 'longpress', 'slide', 'pinch'].includes(cmd)) allowed['--nth'] = true
+  if (cmd === 'drag') Object.assign(allowed, { '--hold': true, '--ms': true })
+  if (cmd === 'pinch') allowed['--ms'] = true
   if (cmd === 'look') Object.assign(allowed, { '--windows': false, '--wait': true })
   if (cmd === 'ui') Object.assign(allowed, { '--all': false, '--windows': false, '--json': false, '--wait': true })
   if (['log', 'crash', 'perf', 'audio', 'media'].includes(cmd)) allowed['--package'] = true

@@ -29,6 +29,7 @@ else if (cmd.includes('app_process') && process.env.BUSY) {
   process.exit(2);
 }
 else if (cmd.startsWith('ps -A')) process.stdout.write(process.env.PS || '');
+else if (cmd.includes('--gesture')) process.stdout.write(process.env.GESTURE ?? '{"ok":true}');
 else if (cmd.includes('--set-text')) {
   const text = Buffer.from(cmd.match(/--set-text (\\S+)/)[1], 'base64').toString();
   process.stdout.write(process.env.SET_TEXT ?? JSON.stringify({ ok: true, value: text, text, password: false }));
@@ -126,6 +127,49 @@ const isInput = (c) => c[0] === 'shell' && c[1].startsWith("'input'")
 const typed = (result) => result.calls.map((c) => c[1]?.match(/--set-text (\S+)( --append)?/)).filter(Boolean)
   .map((m) => Buffer.from(m[1], 'base64').toString() + (m[2] ? ' [append]' : ''))
 
+const gestures = (result) => result.calls.map((c) => c[1]?.match(/--gesture (\S+)/)).filter(Boolean)
+  .map((m) => JSON.parse(Buffer.from(m[1], 'base64').toString()))
+test('drag holds then moves one finger, and pinch moves two fingers apart or together', () => {
+  const DUMP = JSON.stringify({ version: 1, windows: [window([node({ text: 'Row 1', x: 100, y: 200 }),
+    node({ text: 'Row 3', x: 100, y: 600 }), node({ class: 'android.widget.ImageView', text: 'Map', x: 500, y: 1000, left: 0, right: 1000 })])] })
+  const drag = ok(run(['drag', '--quiet', 'Row 1', 'Row 3'], { DUMP }))
+  assert.match(drag.stdout, /^dragged Button text="Row 1" .* to Button text="Row 3"/)
+  assert.deepEqual(gestures(drag), [[[[0, 100, 200], [600, 100, 200], [1100, 100, 600]]]])
+  const plain = ok(run(['drag', '--quiet', '--hold', '0', '--ms', '200', '--', '10,20', 'Row 3'], { DUMP }))
+  assert.deepEqual(gestures(plain), [[[[0, 10, 20], [0, 10, 20], [200, 100, 600]]]])
+  const out = ok(run(['pinch', '--quiet', 'Map', 'out'], { DUMP, DISPLAYS: 'cur=1080x2400' }))
+  assert.match(out.stdout, /^pinched out ImageView text="Map"/)
+  assert.deepEqual(gestures(out), [[[[0, 364, 1000], [500, 192, 1000]], [[0, 636, 1000], [500, 808, 1000]]]])
+  const zoomOut = ok(run(['pinch', '--quiet', '--ms', '300', '--', '540,300', 'in'], { DUMP, DISPLAYS: 'cur=1080x2400' }))
+  assert.deepEqual(gestures(zoomOut), [[[[0, 540, 192], [300, 540, 252]], [[0, 540, 408], [300, 540, 348]]]])
+  const fullScreen = JSON.stringify({ version: 1, windows: [window([node({ text: 'Map', x: 540, y: 1200, left: 0, top: 0, right: 1080, bottom: 2400 })])] })
+  const edges = gestures(ok(run(['pinch', '--quiet', 'Map', 'in'], { DUMP: fullScreen, DISPLAYS: 'cur=1080x2400' })))[0].flat().map((f) => f[2])
+  assert.ok(Math.min(...edges) >= 192 && Math.max(...edges) <= 2208, String(edges))
+  const refused = run(['drag', '--quiet', 'Row 1', 'Row 3'], { DUMP, GESTURE: '{"ok":false}' })
+  assert.match(refused.stderr, /Android refused the gesture before it started/)
+  assert.equal(gestures(refused).length, 1)
+  const missing = run(['drag', '--quiet', 'Row 1', 'Nope'], { DUMP })
+  assert.match(missing.stderr, /no element matches "Nope"/)
+  assert.equal(gestures(missing).length, 0)
+})
+test('a gesture goes through the daemon, which is never asked twice', async () => {
+  const data = { version: 1, windows: [window([node({ text: 'Row 1', x: 100, y: 200 })])], seq: 3 }
+  const daemon = await fakeDaemon(data, { ok: true })
+  try {
+    const drag = await runWithDaemon(['drag', '--quiet', 'Row 1', '300,900', '--hold', '100'], daemon.port)
+    assert.equal(drag.status, 0, drag.stderr)
+    assert.deepEqual(daemon.requests.at(-1), { hash: fixtureHash, protocol: 4, cmd: 'gesture', ms: 600,
+      pointers: [[[0, 100, 200], [100, 100, 200], [600, 300, 900]]] })
+    assert.equal(gestures(drag).length, 0)
+  } finally { await daemon.close() }
+  const lost = await fakeDaemon({ ...{ version: 1, windows: [window([node({ text: 'Row 1' })])], seq: 3 } }, '{"accepted":true}\n')
+  try {
+    const drag = await runWithDaemon(['drag', '--quiet', 'Row 1', '300,900'], lost.port)
+    assert.equal(drag.status, 1)
+    assert.match(drag.stderr, /stopped during drag, which may have happened/)
+    assert.equal(gestures(drag).length, 0)
+  } finally { await lost.close() }
+})
 test('bad actions fail before invoking adb', () => {
   for (const args of [ ['tap'], ['tap', ''], ['longpress'], ['slide', '0.5'],
     ['tap', 'Delete', '--nth', '-1'], ['tap', 'Delete', '--nth'], ['tap', 'Delete', '--nth', '1.5'],
@@ -133,7 +177,9 @@ test('bad actions fail before invoking adb', () => {
     ['swipe', '0', 'NaN', '1', '1'], ['launch'], ['stop'], ['clear'],
     ['clear', 'com.example; echo injected'], ['launch', 'com.example', 'extra'],
     ['wait', 'Delete', 'Infinity'], ['gone', 'Delete', '-1'], ['open'], ['log', '--lines', '0'],
-    ['log', '--package', 'com.example; echo injected'], ['log', '['], ['wat'] ]) {
+    ['log', '--package', 'com.example; echo injected'], ['log', '['], ['wat'],
+    ['drag', 'Delete'], ['drag', 'a', 'b', 'c'], ['drag', 'a', 'b', '--hold', '-1'], ['drag', 'a', 'b', '--ms', '0'],
+    ['pinch', 'Delete'], ['pinch', 'Delete', 'sideways'], ['pinch', 'Delete', 'out', '--ms', 'x'] ]) {
     const result = run(args)
     assert.equal(result.status, 1, JSON.stringify(args))
     assert.deepEqual(result.calls, [], JSON.stringify(args))
@@ -334,7 +380,7 @@ test('a running daemon answers without starting the helper', async () => {
     const ui = await runWithDaemon(['ui', '--json', '--all', '--windows'], daemon.port)
     assert.equal(ui.status, 0, ui.stderr)
     assert.deepEqual(JSON.parse(ui.stdout), data)
-    assert.deepEqual(daemon.requests, [{ hash: fixtureHash, protocol: 3, all: true, windows: true }])
+    assert.deepEqual(daemon.requests, [{ hash: fixtureHash, protocol: 4, all: true, windows: true }])
     assert.deepEqual(ui.calls, [['forward', '--list']])
   } finally { await daemon.close() }
 })
@@ -344,7 +390,7 @@ test('actions go through the daemon, and fall back to input when it cannot injec
   try {
     const tap = await runWithDaemon(['tap', '--quiet', 'From daemon'], daemon.port)
     assert.equal(tap.status, 0, tap.stderr)
-    assert.deepEqual(daemon.requests[1], { hash: fixtureHash, protocol: 3, cmd: 'tap', x: 7, y: 200 })
+    assert.deepEqual(daemon.requests[1], { hash: fixtureHash, protocol: 4, cmd: 'tap', x: 7, y: 200 })
     assert.ok(!tap.calls.some((c) => c[1]?.startsWith("'input'")))
     const fallback = await runWithDaemon(['tap', '--quiet', 'From daemon'], daemon.port)
     assert.deepEqual(fallback.calls.filter(isInput).at(-1), shellCommand('input', 'tap', 7, 200))
@@ -678,19 +724,22 @@ test('mcp run returns per-step JSON, and the measured steps on failure', () => {
     { id: 5, method: 'tools/call', params: { name: 'run', arguments: { steps: [['wait', '--windows', '--', 'x', '61']] } } },
     { id: 6, method: 'tools/call', params: { name: 'run', arguments: { steps: [{ do: ['key', 'back'], settle: 61 }] } } },
     { id: 7, method: 'tools/call', params: { name: 'run', arguments: { steps: [['key', 'back']], package: 'com.example', trace: true } } },
+    { id: 8, method: 'tools/call', params: { name: 'run', arguments: { steps: [['drag', '--hold', '60001', '--', 'a', 'b']] } } },
+    { id: 9, method: 'tools/call', params: { name: 'drag', arguments: { from: 'a', to: 'b', ms: 60001 } } },
   ].map((m) => JSON.stringify({ jsonrpc: '2.0', ...m })).join('\n')
   writeFileSync(callsFile, '')
   rmSync(`${callsFile}.n`, { force: true })
   const result = ok(spawnSync(process.execPath, [join(dir, 'adrive.mjs'), 'mcp'], {
     input: messages, encoding: 'utf8', timeout: 5000, env: environment({ SAMPLE: sampleOut([1, 1], 1000, 5) }) }))
-  const [passed, failed, invalid, shot, wait, settle, traced] = result.stdout.trim().split('\n').map(JSON.parse)
+  const [passed, failed, invalid, shot, wait, settle, traced, longDrag, longTool] = result.stdout.trim().split('\n').map(JSON.parse)
   assert.deepEqual(JSON.parse(passed.result.content[0].text).steps.map((s) => s.frames.total), [5, 5])
   assert.equal(failed.result.isError, true)
   assert.equal(JSON.parse(failed.result.content[0].text).steps.length, 2)
   assert.match(failed.result.content[1].text, /step 2 failed: no element matches "Missing"/)
   assert.equal(invalid.result.content[0].text, 'steps must be an array')
   assert.match(shot.result.content[0].text, /shot is CLI-only/)
-  for (const r of [wait, settle]) assert.match(r.result.content[0].text, /<= 60 seconds/)
+  for (const r of [wait, settle, longDrag]) assert.match(r.result.content[0].text, /<= 60 seconds/)
+  assert.match(longTool.result.content[0].text, /ms must be <= 60000/)
   const tracePath = JSON.parse(traced.result.content[0].text).trace
   assert.ok(tracePath.startsWith(tmpdir()))
   assert.equal(readFileSync(tracePath, 'utf8'), 'trace')
@@ -867,7 +916,7 @@ test('type sets any Unicode text and fails when the field shows something else',
   try {
     const result = await runWithDaemon(['type', '--quiet', '--', '日本語'], daemon.port)
     assert.equal(result.status, 0, result.stderr)
-    assert.deepEqual(daemon.requests, [{ hash: fixtureHash, protocol: 3, cmd: 'text', text: '日本語', append: false }])
+    assert.deepEqual(daemon.requests, [{ hash: fixtureHash, protocol: 4, cmd: 'text', text: '日本語', append: false }])
   } finally { await daemon.close() }
 })
 test('a toggled switch is a change, and the daemon settles once no event arrives', async () => {
