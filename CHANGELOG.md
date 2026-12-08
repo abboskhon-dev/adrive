@@ -11,6 +11,10 @@ release retitles it `## <version> — <date>`.
   - `--update-snapshots` writes the baselines; a run fails when more than 0.1% of the pixels changed, or the step's `threshold`.
   - Masks by ref, query or rectangle; the status bar, navigation bar and keyboard are always masked.
   - A failure writes the screenshot and a diff image next to the baseline.
+- **`drag` and `pinch` gestures** (#29)
+  - `drag <from> <to>` long-presses, then moves, so lists reorder and drag and drop fires; `--hold 0` makes it a plain drag.
+  - `pinch <target> in|out` moves two fingers together or apart.
+  - Both work as `run` steps and MCP tools.
 - **`audio` says which track is heard and counts dropouts** (#41)
   - Each active track is marked audible, or muted by track volume, stream volume, master mute, the system or mixer gain.
   - `audio 30` reports the underrun frames and dropouts each track gained in 30 s; the MCP tool takes `seconds`.

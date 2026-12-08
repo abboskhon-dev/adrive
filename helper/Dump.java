@@ -13,6 +13,8 @@ import android.view.KeyEvent;
 import android.util.Base64;
 import android.util.Log;
 import android.view.MotionEvent;
+import android.view.MotionEvent.PointerCoords;
+import android.view.MotionEvent.PointerProperties;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import java.io.BufferedReader;
@@ -20,6 +22,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.lang.reflect.InvocationTargetException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import org.json.JSONArray;
@@ -29,7 +32,7 @@ import org.json.JSONObject;
 public class Dump {
   static final String SOCKET = "adrive";
   // Bump with any change to the request or reply lines; adrive.mjs sends the same number.
-  static final int PROTOCOL = 3;
+  static final int PROTOCOL = 4;
   static HandlerThread thread;
   static UiAutomation ua;
   static boolean connected;
@@ -48,6 +51,17 @@ public class Dump {
       if (Looper.getMainLooper() == null) Looper.prepareMainLooper();
       if (flags.contains("--serve")) {
         serve(args[1], Long.parseLong(args[2]) * 1000);
+      } else if (flags.contains("--gesture")) {
+        connect();
+        JSONArray paths = new JSONArray(new String(Base64.decode(args[1], Base64.DEFAULT), "UTF-8"));
+        try {
+          gesture(paths);
+          System.out.println(new JSONObject().put("ok", true));
+        } catch (Refused e) {
+          System.out.println(new JSONObject().put("ok", false));
+        } catch (IllegalArgumentException | Partial e) {
+          System.out.println(new JSONObject().put("error", e.getMessage()));
+        }
       } else if (flags.contains("--set-text")) {
         connect();
         String text = args[1].equals("-") ? "" : new String(Base64.decode(args[1], Base64.DEFAULT), "UTF-8");
@@ -151,7 +165,7 @@ public class Dump {
             reply = null;
           } else {
             // Past this line the CLI must not resend: the input may already have happened.
-            if (cmd.equals("tap") || cmd.equals("swipe") || cmd.equals("key") || cmd.equals("text")) write(client, new JSONObject().put("accepted", true).toString());
+            if (cmd.equals("tap") || cmd.equals("swipe") || cmd.equals("gesture") || cmd.equals("key") || cmd.equals("text")) write(client, new JSONObject().put("accepted", true).toString());
             delivered = cmd.equals("text");
             try {
               if (cmd.equals("dump")) reply = snapshot(request.optBoolean("all"), request.optBoolean("windows"));
@@ -215,6 +229,7 @@ public class Dump {
     switch (cmd) {
       case "tap": swipe(r.getInt("x"), r.getInt("y"), r.getInt("x"), r.getInt("y"), 0); break;
       case "swipe": swipe(r.getInt("x1"), r.getInt("y1"), r.getInt("x2"), r.getInt("y2"), r.getLong("ms")); break;
+      case "gesture": gesture(r.getJSONArray("pointers")); break;
       case "key": {
         String name = r.getString("key");
         int code = name.matches("\\d+") ? Integer.parseInt(name) : KeyEvent.keyCodeFromString(name);
@@ -296,6 +311,77 @@ public class Dump {
       try { touch(MotionEvent.ACTION_CANCEL, down, SystemClock.uptimeMillis(), x2, y2); } catch (Refused ignored) {}
       throw new Partial();
     }
+  }
+
+  // Each path is one finger's [ms, x, y] keyframes: down at the first, up at the last, moving between them every 10 ms.
+  static void gesture(JSONArray paths) throws Exception {
+    int n = paths.length();
+    if (n < 1 || n > 10) throw new IllegalArgumentException("a gesture needs 1 to 10 pointers");
+    double[][][] keys = new double[n][][];
+    long total = 0;
+    for (int i = 0; i < n; i++) {
+      JSONArray path = paths.getJSONArray(i);
+      if (path.length() < 2) throw new IllegalArgumentException("a pointer needs at least 2 keyframes");
+      keys[i] = new double[path.length()][];
+      for (int k = 0; k < path.length(); k++) {
+        JSONArray f = path.getJSONArray(k);
+        keys[i][k] = new double[] {f.getDouble(0), f.getDouble(1), f.getDouble(2)};
+        if (k > 0 && keys[i][k][0] < keys[i][k - 1][0]) throw new IllegalArgumentException("keyframe times must not go back");
+      }
+      total = Math.max(total, (long) keys[i][keys[i].length - 1][0]);
+    }
+    List<Integer> active = new ArrayList<>();
+    boolean[] done = new boolean[n];
+    long down = SystemClock.uptimeMillis();
+    try {
+      for (long t = 0; ; t = Math.min(total, t + 10)) {
+        SystemClock.sleep(Math.max(0, down + t - SystemClock.uptimeMillis()));
+        for (int i = 0; i < n; i++) {
+          if (done[i] || active.contains(i) || keys[i][0][0] > t) continue;
+          int at = 0;
+          while (at < active.size() && active.get(at) < i) at++;
+          active.add(at, i);
+          // Refused on the first DOWN, nothing reached the app and the CLI may report it plainly.
+          pointers(active.size() == 1 ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_POINTER_DOWN | at << MotionEvent.ACTION_POINTER_INDEX_SHIFT, down, active, keys, t);
+        }
+        if (!active.isEmpty()) pointers(MotionEvent.ACTION_MOVE, down, active, keys, t);
+        for (int at = active.size() - 1; at >= 0; at--) {
+          int i = active.get(at);
+          if (keys[i][keys[i].length - 1][0] > t) continue;
+          pointers(active.size() == 1 ? MotionEvent.ACTION_UP : MotionEvent.ACTION_POINTER_UP | at << MotionEvent.ACTION_POINTER_INDEX_SHIFT, down, active, keys, t);
+          active.remove(at);
+          done[i] = true;
+        }
+        if (t >= total) break;
+      }
+    } catch (Refused e) {
+      if (!delivered) throw e;
+      if (!active.isEmpty()) try { pointers(MotionEvent.ACTION_CANCEL, down, active, keys, total); } catch (Refused ignored) {}
+      throw new Partial();
+    }
+  }
+
+  static void pointers(int action, long down, List<Integer> active, double[][][] keys, long t) {
+    int c = active.size();
+    PointerProperties[] props = new PointerProperties[c];
+    PointerCoords[] coords = new PointerCoords[c];
+    for (int k = 0; k < c; k++) {
+      double[][] path = keys[active.get(k)];
+      int seg = 1;
+      while (seg < path.length - 1 && path[seg][0] < t) seg++;
+      double span = path[seg][0] - path[seg - 1][0];
+      double f = span <= 0 ? 1 : Math.max(0, Math.min(1, (t - path[seg - 1][0]) / span));
+      props[k] = new PointerProperties();
+      props[k].id = active.get(k);
+      props[k].toolType = MotionEvent.TOOL_TYPE_FINGER;
+      coords[k] = new PointerCoords();
+      coords[k].x = (float) (path[seg - 1][1] + (path[seg][1] - path[seg - 1][1]) * f);
+      coords[k].y = (float) (path[seg - 1][2] + (path[seg][2] - path[seg - 1][2]) * f);
+      coords[k].pressure = 1;
+      coords[k].size = 1;
+    }
+    MotionEvent e = MotionEvent.obtain(down, down + t, action, c, props, coords, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+    try { inject(e); } finally { e.recycle(); }
   }
 
   static void touch(int action, long down, long time, float x, float y) {
