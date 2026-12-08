@@ -173,7 +173,7 @@ const TOOLS = {
 function runTool(a) {
   const steps = parseSteps(JSON.stringify(a.steps))
   for (const [i, s] of steps.entries()) {
-    if (s.args[0] === 'shot') throw new Error(`step ${i + 1}: shot is CLI-only; use the screenshot tool`)
+    if (s.args[0] === 'shot' || s.args[0] === 'snap') throw new Error(`step ${i + 1}: ${s.args[0]} is CLI-only; use the screenshot tool`)
     const rest = s.args.slice(1).filter((x) => x !== '--windows' && x !== '--')
     const seconds = ['wait', 'gone'].includes(s.args[0]) && rest.length > 1 ? +rest.at(-1) : 0
     if (s.settle > 60 || seconds > 60) throw new Error(`step ${i + 1}: waits and settle must be <= 60 seconds`)

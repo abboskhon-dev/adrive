@@ -7,6 +7,10 @@ release retitles it `## <version> — <date>`.
 
 ### Added
 
+- **`run` compares screenshots with a `snap` step** (#31)
+  - `--update-snapshots` writes the baselines; a run fails when more than 0.1% of the pixels changed, or the step's `threshold`.
+  - Masks by ref, query or rectangle; the status bar, navigation bar and keyboard are always masked.
+  - A failure writes the screenshot and a diff image next to the baseline.
 - **`audio` says which track is heard and counts dropouts** (#41)
   - Each active track is marked audible, or muted by track volume, stream volume, master mute, the system or mixer gain.
   - `audio 30` reports the underrun frames and dropouts each track gained in 30 s; the MCP tool takes `seconds`.
