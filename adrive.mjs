@@ -113,6 +113,10 @@ function arity(args, min, max, usage) {
 function helperHash() {
   let bytes
   try { bytes = readFileSync(localDex) } catch { throw new Error('helper missing: run ./build.sh first') }
+  if (!bytes.includes(`adrive-protocol-${PROTOCOL}\0`)) {
+    const built = bytes.toString('latin1').match(/adrive-protocol-(\d+)\0/)?.[1] ?? 'unknown'
+    throw new Error(`helper/build/classes.dex does not match adrive.mjs (protocol ${built}, need ${PROTOCOL}): run ./build.sh`)
+  }
   return createHash('md5').update(bytes).digest('hex')
 }
 const HOLDERS = [[/\bapp_process\b.*\bDump\b/, 'another adrive helper'], [/\bio\.appium\.uiautomator2\b/, 'Appium'],
@@ -191,6 +195,7 @@ async function daemonAsk(fields) {
         if (i % 5 === 0 && pid > 0 && !sh(`kill -0 ${pid} 2>/dev/null && echo up; true`).includes('up')) return null
         if (i === 150) throw Object.assign(new Error('adrive helper did not start within 15 s; run adrive daemon stop'), { fatal: true })
       }
+      if (reply.error === 'stale') throw Object.assign(new Error(`the helper on the device rejects this adrive (protocol ${PROTOCOL}): run ./build.sh, then adrive daemon stop`), { fatal: true })
     }
     return reply?.restart ? null : reply
   } catch (e) { if (e.fatal) throw e; return null }
@@ -1337,6 +1342,7 @@ async function main([cmd, ...raw]) {
       const port = forwardedPort(false)
       const reply = port && await ask(port, { cmd: args[0] })
       if (port && args[0] === 'stop') adb(['forward', '--remove', `tcp:${port}`])
+      try { helperHash() } catch (e) { console.log(e.message) }
       if (!reply?.ok) return console.log('not running')
       return console.log(args[0] === 'stop' ? 'stopped' : `running (pid ${reply.pid}, exits after ${reply.idleSeconds} s idle)`)
     }

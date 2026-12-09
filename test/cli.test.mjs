@@ -15,7 +15,8 @@ after(() => rmSync(dir, { recursive: true, force: true }))
 mkdirSync(join(dir, 'helper/build'), { recursive: true })
 for (const file of ['adrive.mjs', 'mcp.mjs']) copyFileSync(new URL(`../${file}`, import.meta.url), join(dir, file))
 writeFileSync(join(dir, 'package.json'), '{"version":"0.0.0"}')
-writeFileSync(join(dir, 'helper/build/classes.dex'), 'fixture')
+const fixtureDex = 'fixture adrive-protocol-4\0'
+writeFileSync(join(dir, 'helper/build/classes.dex'), fixtureDex)
 const callsFile = join(dir, 'calls.jsonl')
 const bin = join(dir, 'adb')
 writeFileSync(bin, `#!${process.execPath}
@@ -372,7 +373,7 @@ test('media keeps same-tag sessions apart, clamps the position and stays inside 
   assert.doesNotMatch(ok(run(['media', '--package', 'com.example'], { MEDIA })).stdout, /NaN/)
 })
 
-const fixtureHash = createHash('md5').update('fixture').digest('hex')
+const fixtureHash = createHash('md5').update(fixtureDex).digest('hex')
 const helperCalls = (calls) => calls.filter(c => /app_process|md5sum/.test(c[1] ?? ''))
 
 test('a running daemon answers without starting the helper', async () => {
@@ -473,6 +474,27 @@ test('a missing or stale daemon is started with the current helper, then asked a
       assert.match(start[1], new RegExp(`Dump --serve ${fixtureHash} 5 >/dev/null 2>&1 & echo \\$!$`))
     } finally { await daemon.close() }
   }
+})
+test('a helper that is still stale after a restart says to rebuild', async () => {
+  const daemon = await fakeDaemon({ error: 'stale' })
+  try {
+    const result = await runWithDaemon(['ui'], daemon.port)
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /rejects this adrive \(protocol 4\): run \.\/build\.sh/)
+  } finally { await daemon.close() }
+})
+test('a dex built for another protocol fails before any device call', () => {
+  const dex = join(dir, 'helper/build/classes.dex')
+  try {
+    for (const [bytes, built] of [['fixture adrive-protocol-3\0', '3'], ['fixture', 'unknown']]) {
+      writeFileSync(dex, bytes)
+      const result = run(['ui'])
+      assert.equal(result.status, 1)
+      assert.match(result.stderr, new RegExp(`protocol ${built}, need 4\\): run \\./build\\.sh`))
+      assert.deepEqual(result.calls, [])
+      assert.match(ok(run(['daemon', 'stop'])).stdout, new RegExp(`protocol ${built}, need 4`))
+    }
+  } finally { writeFileSync(dex, fixtureDex) }
 })
 test('a daemon error is reported; no forward falls back to one helper run', async () => {
   const daemon = await fakeDaemon({ error: 'java.lang.IllegalStateException: no accessible active window' })
@@ -874,7 +896,7 @@ test('ADRIVE_NO_DAEMON only disables the daemon when set to 1', async () => {
   assert.equal(daemon.requests.length, 1)
 })
 test('version prints the package version', () => {
-  const sha = createHash('sha256').update('fixture').digest('hex')
+  const sha = createHash('sha256').update(fixtureDex).digest('hex')
   assert.equal(ok(run(['--version'])).stdout, `0.0.0\nhelper sha256 ${sha}\n`)
   assert.equal(ok(run(['version'])).stdout, `0.0.0\nhelper sha256 ${sha}\n`)
 })
