@@ -33,6 +33,8 @@ public class Dump {
   static final String SOCKET = "adrive";
   // Bump with any change to the request or reply lines; adrive.mjs sends the same number.
   static final int PROTOCOL = 4;
+  // adrive.mjs finds this string in the dex to refuse a stale build.
+  static final String PROTOCOL_MARK = "adrive-protocol-" + PROTOCOL;
   static HandlerThread thread;
   static UiAutomation ua;
   static boolean connected;

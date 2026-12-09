@@ -21,6 +21,9 @@ release retitles it `## <version> — <date>`.
 
 ### Fixed
 
+- **A helper dex built for another protocol fails at once**
+  - adrive refuses a `helper/build/classes.dex` older than `adrive.mjs` before any device call, and says to run `./build.sh`; it used to fail every command with "adrive helper failed: stale".
+  - `adrive daemon status` and `stop` report the mismatch too.
 - **`audio` finds the app's tracks on Android 17**
   - It printed "no audio tracks" because the client column changed to `pid/uid`.
 
